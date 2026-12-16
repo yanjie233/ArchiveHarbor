@@ -1,0 +1,37 @@
+{
+  "telegram": {
+    "api_id": 123456,
+    "api_hash": "SET_VIA_ARCHIVEHARBOR_API_HASH_OR_LOCAL_CONFIG",
+    "bot_token": "SET_VIA_ARCHIVEHARBOR_BOT_TOKEN_OR_LOCAL_CONFIG",
+    "history_channel_id": -1000000000000,
+    "required_channel_id": -1000000000001,
+    "join_url": "https://t.me/your_subscription_channel",
+    "owner_ids": [123456789],
+    "allowed_user_ids": [123456789]
+  },
+  "storage": {
+    "work_dir": "/var/lib/archiveharbor/work",
+    "database": "/var/lib/archiveharbor/archiveharbor.sqlite3",
+    "session": "/var/lib/archiveharbor/archiveharbor.session"
+  },
+  "limits": {
+    "max_archive_bytes": 1900000000,
+    "max_extracted_bytes": 8000000000,
+    "max_entries": 300,
+    "max_single_file_bytes": 1900000000,
+    "max_compression_ratio": 1000,
+    "disk_reserve_bytes": 1000000000
+  },
+  "runtime": {
+    "workers": 2,
+    "free_queue": 2,
+    "premium_queue": 5,
+    "queue_timeout_hours": 12,
+    "status_interval_seconds": 10,
+    "seven_zip": "7zz",
+    "ffmpeg": "ffmpeg",
+    "ffprobe": "ffprobe",
+    "bot_token_env": "ARCHIVEHARBOR_BOT_TOKEN",
+    "api_hash_env": "ARCHIVEHARBOR_API_HASH"
+  }
+}
