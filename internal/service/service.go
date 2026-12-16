@@ -4,6 +4,7 @@ package service
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -140,7 +141,15 @@ func (e *Engine) Start(ctx context.Context, in telegram.Inbound) (app.Task, erro
 		return app.Task{}, fmt.Errorf("archive exceeds %d byte limit", max)
 	}
 	if _, err := e.store.GetUser(ctx, in.SenderID); err != nil {
-		return app.Task{}, errors.New("user is not on the configured allowlist")
+		if !errors.Is(err, billing.ErrNotFound) && !errors.Is(err, sql.ErrNoRows) {
+			return app.Task{}, fmt.Errorf("look up user allowlist membership: %w", err)
+		}
+		if len(e.cfg.Telegram.AllowedUserIDs) > 0 {
+			return app.Task{}, errors.New("user is not on the configured allowlist")
+		}
+		if err = e.store.AddUser(ctx, in.SenderID, "free"); err != nil {
+			return app.Task{}, fmt.Errorf("register user: %w", err)
+		}
 	}
 	tid, err := id()
 	if err != nil {

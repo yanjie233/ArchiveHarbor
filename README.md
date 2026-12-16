@@ -26,7 +26,7 @@ go build -trimpath -ldflags='-s -w -X main.version=0.1.0-beta' -o dist/archiveha
 
 ## Configuration
 
-Copy `config.example.json` to a private file. Set distinct `history_channel_id`, `required_channel_id`, and `join_url`. Set API credentials in that private config or via `ARCHIVEHARBOR_BOT_TOKEN` and `ARCHIVEHARBOR_API_HASH`. Keep the config, session, database and work directory private; never commit them. Start with:
+Copy `config.example.json` to a private file. Set distinct `history_channel_id`, `required_channel_id`, and `join_url`. Set API credentials in that private config or via `ARCHIVEHARBOR_BOT_TOKEN` and `ARCHIVEHARBOR_API_HASH`. `allowed_user_ids` seeds the initial user allowlist; when it is empty, any user who passes the required-channel membership check is automatically registered with the free tier. Admins can add users later with `/admin allow add <UID>`. Keep the config, session, database and work directory private; never commit them. Start with:
 
 ```sh
 archiveharbor -config /etc/archiveharbor/config.json

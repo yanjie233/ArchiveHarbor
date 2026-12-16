@@ -32,9 +32,25 @@ func testEngine(t *testing.T) (*Engine, *billing.Store) {
 
 func TestStartRejectsUsersOutsideAllowlist(t *testing.T) {
 	e, _ := testEngine(t)
+	e.cfg.Telegram.AllowedUserIDs = []int64{4}
 	_, err := e.Start(context.Background(), telegram.Inbound{SenderID: 99, Size: 1, Filename: "blocked.zip", Document: &telegram.DocumentReference{ID: 1}})
 	if err == nil {
 		t.Fatal("user outside configured allowlist was admitted")
+	}
+}
+
+func TestStartAutomaticallyRegistersWhenAllowlistIsEmpty(t *testing.T) {
+	e, store := testEngine(t)
+	task, err := e.Start(context.Background(), telegram.Inbound{SenderID: 99, Size: 1, Filename: "open.zip", Document: &telegram.DocumentReference{ID: 1}})
+	if err != nil {
+		t.Fatalf("empty allowlist should admit a channel member: %v", err)
+	}
+	if task.UserID != 99 {
+		t.Fatalf("task registered to user %d, want 99", task.UserID)
+	}
+	user, err := store.GetUser(context.Background(), 99)
+	if err != nil || user.Membership != "free" {
+		t.Fatalf("auto-registered user = %+v, err=%v; want free membership", user, err)
 	}
 }
 
