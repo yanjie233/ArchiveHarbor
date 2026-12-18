@@ -18,10 +18,19 @@ ArchiveHarbor is a self-hosted Telegram cloud extraction bot written in Go. It u
 
 ## Build and verify
 
+The official Linux release includes both architectures:
+
+- `archiveharbor-linux-amd64` — Linux x86-64 with CGO/SQLite.
+- `archiveharbor-linux-arm64` — Linux ARM64 with CGO/SQLite.
+
+Release binaries are built inside Ubuntu 22.04, keeping the glibc baseline at the older compatible level instead of inheriting a newer host runner's libc. They use the standard Go CPU baselines (`amd64` GOAMD64 v1 and ARM64 v8.0). A release binary still requires glibc and a C runtime; this is separate from CPU compatibility.
+
+The previous CPU compatibility failure was caused by the released binary being built for `linux/amd64` only. An ARM64 host cannot execute that ELF binary natively. There was also a separate portability risk: a CGO build links against the glibc version available on the build runner, so a binary built on a newer Linux image can fail on an older system with `GLIBC_x.y not found`. The release workflow now addresses both issues by producing an ARM64 artifact and building Linux binaries against an Ubuntu 22.04 glibc baseline.
+
 ```sh
 go test -race ./...
 go vet ./...
-go build -trimpath -ldflags='-s -w -X main.version=0.1.0-beta' -o dist/archiveharbor ./cmd/archiveharbor
+go build -trimpath -ldflags='-s -w -X main.version=0.1.1' -o dist/archiveharbor-linux-amd64 ./cmd/archiveharbor
 ```
 
 ## Configuration
