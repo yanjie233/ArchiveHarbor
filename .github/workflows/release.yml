@@ -50,7 +50,7 @@ jobs:
             bash -euxo pipefail -c '
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
-              apt-get install --no-install-recommends -y ca-certificates curl file gcc binutils
+              apt-get install --no-install-recommends -y ca-certificates curl file gcc libc6-dev binutils
               if [[ "$TARGET_ARCH" == "arm64" ]]; then
                 apt-get install --no-install-recommends -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu
                 export CC=aarch64-linux-gnu-gcc
