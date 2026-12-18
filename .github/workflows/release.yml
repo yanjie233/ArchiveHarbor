@@ -32,6 +32,7 @@ jobs:
             artifact: archiveharbor-linux-arm64
     steps:
       - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
       - name: Build Linux glibc binary
         env:
           TARGET_ARCH: ${{ matrix.goarch }}
@@ -40,26 +41,34 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          export DEBIAN_FRONTEND=noninteractive
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y ca-certificates file binutils
           if [[ "$TARGET_ARCH" == "arm64" ]]; then
-            sudo apt-get install --no-install-recommends -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu
-            export CC=aarch64-linux-gnu-gcc
+            image=arm64v8/ubuntu:22.04
           else
-            export CC=gcc
+            image=amd64/ubuntu:22.04
           fi
-          curl -fsSL https://go.dev/dl/go1.26.0.linux-amd64.tar.gz -o /tmp/go.tar.gz
-          sudo tar -C /opt -xzf /tmp/go.tar.gz
-          mkdir -p dist upload
-          output="dist/$ARTIFACT"
-          CGO_ENABLED=1 GOOS=linux GOARCH="$TARGET_ARCH" GOAMD64=v1 GOARM64=v8.0 \
-            /opt/go/bin/go build -trimpath \
-            -ldflags="-s -w -X main.version=${VERSION#v}" \
-            -o "$output" ./cmd/archiveharbor
-          file "$output"
-          readelf --version-info "$output" | grep -o "GLIBC_[0-9.]*" | sort -Vu
-          cp "$output" "upload/$ARTIFACT"
+          docker run --rm \
+            -e TARGET_ARCH \
+            -e ARTIFACT \
+            -e VERSION \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -w /src \
+            "$image" \
+            bash -euxo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install --no-install-recommends -y ca-certificates curl file gcc binutils
+              curl -fsSL https://go.dev/dl/go1.26.0.linux-amd64.tar.gz -o /tmp/go.tar.gz
+              tar -C /opt -xzf /tmp/go.tar.gz
+              mkdir -p dist upload
+              output="dist/$ARTIFACT"
+              CGO_ENABLED=1 GOOS=linux GOARCH="$TARGET_ARCH" GOAMD64=v1 GOARM64=v8.0 \
+                /opt/go/bin/go build -trimpath \
+                -ldflags="-s -w -X main.version=${VERSION#v}" \
+                -o "$output" ./cmd/archiveharbor
+              file "$output"
+              readelf --version-info "$output" | grep -o "GLIBC_[0-9.]*" | sort -Vu
+              cp "$output" "upload/$ARTIFACT"
+            '
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
