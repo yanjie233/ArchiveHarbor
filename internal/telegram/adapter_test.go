@@ -13,8 +13,14 @@ import (
 func TestGogramHandlerSignaturesAreExplicit(t *testing.T) {
 	var messageHandler gogram.MessageHandler = func(*gogram.NewMessage) error { return nil }
 	var callbackHandler gogram.CallbackHandler = func(*gogram.CallbackQuery) error { return nil }
-	if messageHandler == nil || callbackHandler == nil {
-		t.Fatal("gogram handlers unexpectedly nil")
+	client, err := gogram.NewClient(gogram.ClientConfig{AppID: 6, AppHash: "test", NoUpdates: false, NoPreconnect: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	messageHandle := client.AddMessageHandler(string(gogram.OnNewMessage), messageHandler)
+	callbackHandle := client.AddCallbackHandler(string(gogram.OnCallbackQuery), callbackHandler)
+	if messageHandle == nil || callbackHandle == nil {
+		t.Fatal("gogram did not register message and callback handlers")
 	}
 }
 
