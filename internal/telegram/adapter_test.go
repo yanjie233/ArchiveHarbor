@@ -12,7 +12,7 @@ import (
 
 func TestGogramHandlerSignaturesAreExplicit(t *testing.T) {
 	var messageHandler gogram.MessageHandler = func(*gogram.NewMessage) error { return nil }
-	var callbackHandler func(*gogram.CallbackQuery) error = func(*gogram.CallbackQuery) error { return nil }
+	var callbackHandler gogram.CallbackHandler = func(*gogram.CallbackQuery) error { return nil }
 	if messageHandler == nil || callbackHandler == nil {
 		t.Fatal("gogram handlers unexpectedly nil")
 	}
