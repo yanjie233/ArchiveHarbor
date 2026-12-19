@@ -22,7 +22,7 @@ import (
 	"github.com/yanjie233/ArchiveHarbor/internal/telegram"
 )
 
-var version = "0.1.1"
+var version = "0.1.2"
 
 func initializeStore(ctx context.Context, c config.Config) (*sql.DB, *billing.Store, error) {
 	for _, d := range []string{c.Storage.WorkDir, filepath.Dir(c.Storage.Database), filepath.Dir(c.Storage.Session)} {

@@ -6,9 +6,27 @@ import (
 	"os"
 	"reflect"
 	"testing"
+	"time"
 
 	gogram "github.com/amarnathcjd/gogram/telegram"
 )
+
+func TestGogramHandlersAreRegisteredWithTypedAPIs(t *testing.T) {
+	client, err := gogram.NewClient(gogram.ClientConfig{AppID: 6, AppHash: "test", NoUpdates: false, NoPreconnect: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	messageCalled := make(chan struct{}, 1)
+	messageHandler := func(*gogram.NewMessage) error { messageCalled <- struct{}{}; return nil }
+	client.Cache.UpdatePeersToCache([]gogram.User{&gogram.UserObj{ID: 7, AccessHash: 11}}, nil)
+	client.On(gogram.OnNewMessage, messageHandler)
+	gogram.HandleIncomingUpdates(&gogram.UpdateShortMessage{ID: 1, UserID: 7, Date: 1, Pts: 1, PtsCount: 1, Message: "/start"}, client)
+	select {
+	case <-messageCalled:
+	case <-time.After(time.Second):
+		t.Fatal("typed message handler was not dispatched")
+	}
+}
 
 func TestReusableReferenceRoundTripAndKindSafety(t *testing.T) {
 	original := ReusableReference{Kind: MediaDocument, Document: &DocumentReference{ID: 19, AccessHash: 23, FileReference: []byte{1, 2, 3}}}
