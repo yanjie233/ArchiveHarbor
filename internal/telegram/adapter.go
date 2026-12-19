@@ -141,7 +141,7 @@ func (a *Adapter) Start(ctx context.Context, handlers Handlers) error {
 	a.started = true
 	a.mu.Unlock()
 	if handlers.Message != nil {
-		var messageHandler gogram.MessageHandler = func(m *gogram.NewMessage) error {
+		var messageHandler func(*gogram.NewMessage) error = func(m *gogram.NewMessage) error {
 			if m == nil || m.Message == nil || m.Message.Out || !m.IsPrivate() {
 				return nil
 			}
@@ -152,7 +152,7 @@ func (a *Adapter) Start(ctx context.Context, handlers Handlers) error {
 		a.client.AddMessageHandler(string(gogram.OnNewMessage), messageHandler)
 	}
 	if handlers.Callback != nil {
-		var callbackHandler gogram.CallbackHandler = func(q *gogram.CallbackQuery) error {
+		var callbackHandler func(*gogram.CallbackQuery) error = func(q *gogram.CallbackQuery) error {
 			if q == nil || q.OriginalUpdate == nil || !q.IsPrivate() {
 				return nil
 			}
