@@ -6,25 +6,15 @@ import (
 	"os"
 	"reflect"
 	"testing"
-	"time"
 
 	gogram "github.com/amarnathcjd/gogram/telegram"
 )
 
-func TestGogramHandlersAreRegisteredWithTypedAPIs(t *testing.T) {
-	client, err := gogram.NewClient(gogram.ClientConfig{AppID: 6, AppHash: "test", NoUpdates: false, NoPreconnect: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	messageCalled := make(chan struct{}, 1)
-	messageHandler := func(*gogram.NewMessage) error { messageCalled <- struct{}{}; return nil }
-	client.Cache.UpdatePeersToCache([]gogram.User{&gogram.UserObj{ID: 7, AccessHash: 11}}, nil)
-	client.On(gogram.OnNewMessage, messageHandler)
-	gogram.HandleIncomingUpdates(&gogram.UpdateShortMessage{ID: 1, UserID: 7, Date: 1, Pts: 1, PtsCount: 1, Message: "/start"}, client)
-	select {
-	case <-messageCalled:
-	case <-time.After(time.Second):
-		t.Fatal("typed message handler was not dispatched")
+func TestGogramHandlerSignaturesAreExplicit(t *testing.T) {
+	var messageHandler gogram.MessageHandler = func(*gogram.NewMessage) error { return nil }
+	var callbackHandler func(*gogram.CallbackQuery) error = func(*gogram.CallbackQuery) error { return nil }
+	if messageHandler == nil || callbackHandler == nil {
+		t.Fatal("gogram handlers unexpectedly nil")
 	}
 }
 

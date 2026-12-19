@@ -141,26 +141,24 @@ func (a *Adapter) Start(ctx context.Context, handlers Handlers) error {
 	a.started = true
 	a.mu.Unlock()
 	if handlers.Message != nil {
-		var messageHandler gogram.MessageHandler = func(m *gogram.NewMessage) error {
+		a.client.On(gogram.OnNewMessage, func(m *gogram.NewMessage) error {
 			if m == nil || m.Message == nil || m.Message.Out || !m.IsPrivate() {
 				return nil
 			}
 			in := inboundFromMessage(m)
 			handlers.Message(ctx, in)
 			return nil
-		}
-		a.client.On(gogram.OnNewMessage, messageHandler)
+		})
 	}
 	if handlers.Callback != nil {
-		var callbackHandler func(*gogram.CallbackQuery) error = func(q *gogram.CallbackQuery) error {
+		a.client.On(gogram.OnCallbackQuery, func(q *gogram.CallbackQuery) error {
 			if q == nil || q.OriginalUpdate == nil || !q.IsPrivate() {
 				return nil
 			}
 			_, _ = a.client.AnswerCallbackQuery(q.QueryID, "")
 			handlers.Callback(ctx, Callback{QueryID: q.QueryID, SenderID: q.GetSenderID(), MessageID: q.OriginalUpdate.MsgID, ChatID: q.GetChatID(), Data: append([]byte(nil), q.OriginalUpdate.Data...)})
 			return nil
-		}
-		a.client.On(gogram.OnCallbackQuery, callbackHandler)
+		})
 	}
 	if err := a.client.ConnectBot(a.cfg.BotToken); err != nil {
 		a.mu.Lock()
