@@ -10,17 +10,24 @@ import (
 	gogram "github.com/amarnathcjd/gogram/telegram"
 )
 
-func TestGogramHandlerSignaturesAreExplicit(t *testing.T) {
-	var messageHandler gogram.MessageHandler = func(*gogram.NewMessage) error { return nil }
-	var callbackHandler gogram.CallbackHandler = func(*gogram.CallbackQuery) error { return nil }
+func TestGogramEventRouterRequiresAnonymousFunctionTypes(t *testing.T) {
 	client, err := gogram.NewClient(gogram.ClientConfig{AppID: 6, AppHash: "test", NoUpdates: false, NoPreconnect: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	messageHandle := client.AddMessageHandler(string(gogram.OnNewMessage), messageHandler)
-	callbackHandle := client.AddCallbackHandler(string(gogram.OnCallbackQuery), callbackHandler)
-	if messageHandle == nil || callbackHandle == nil {
-		t.Fatal("gogram did not register message and callback handlers")
+	namedMessageHandler := gogram.MessageHandler(func(*gogram.NewMessage) error { return nil })
+	if handle := client.On(gogram.OnNewMessage, namedMessageHandler); handle != nil {
+		t.Fatal("gogram accepted a named MessageHandler through its any-based router; this would hide the compatibility bug")
+	}
+	if handle := client.On(gogram.OnNewMessage, func(*gogram.NewMessage) error { return nil }); handle == nil {
+		t.Fatal("gogram rejected the anonymous message handler used by the adapter")
+	}
+	namedCallbackHandler := gogram.CallbackHandler(func(*gogram.CallbackQuery) error { return nil })
+	if handle := client.On(gogram.OnCallbackQuery, namedCallbackHandler); handle != nil {
+		t.Fatal("gogram accepted a named CallbackHandler through its any-based router")
+	}
+	if handle := client.On(gogram.OnCallbackQuery, func(*gogram.CallbackQuery) error { return nil }); handle == nil {
+		t.Fatal("gogram rejected the anonymous callback handler used by the adapter")
 	}
 }
 
