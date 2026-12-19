@@ -141,28 +141,30 @@ func (a *Adapter) Start(ctx context.Context, handlers Handlers) error {
 	a.started = true
 	a.mu.Unlock()
 	if handlers.Message != nil {
-		h := a.client.On(gogram.OnNewMessage, func(m *gogram.NewMessage) error {
+		messageHandler := func(m *gogram.NewMessage) error {
 			if m == nil || m.Message == nil || m.Message.Out || !m.IsPrivate() {
 				return nil
 			}
 			in := inboundFromMessage(m)
 			handlers.Message(ctx, in)
 			return nil
-		})
-		if h == nil {
+		}
+		handle := a.client.On(gogram.OnNewMessage, messageHandler)
+		if handle == nil {
 			return errors.New("gogram rejected private message handler")
 		}
 	}
 	if handlers.Callback != nil {
-		h := a.client.On(gogram.OnCallbackQuery, func(q *gogram.CallbackQuery) error {
+		callbackHandler := func(q *gogram.CallbackQuery) error {
 			if q == nil || q.OriginalUpdate == nil || !q.IsPrivate() {
 				return nil
 			}
 			_, _ = a.client.AnswerCallbackQuery(q.QueryID, "")
 			handlers.Callback(ctx, Callback{QueryID: q.QueryID, SenderID: q.GetSenderID(), MessageID: q.OriginalUpdate.MsgID, ChatID: q.GetChatID(), Data: append([]byte(nil), q.OriginalUpdate.Data...)})
 			return nil
-		})
-		if h == nil {
+		}
+		handle := a.client.On(gogram.OnCallbackQuery, callbackHandler)
+		if handle == nil {
 			return errors.New("gogram rejected private callback handler")
 		}
 	}
