@@ -30,7 +30,7 @@ The previous CPU compatibility failure was caused by the released binary being b
 ```sh
 go test -race ./...
 go vet ./...
-go build -trimpath -ldflags='-s -w -X main.version=0.1.1' -o dist/archiveharbor-linux-amd64 ./cmd/archiveharbor
+go build -trimpath -ldflags='-s -w -X main.version=0.1.2' -o dist/archiveharbor-linux-amd64 ./cmd/archiveharbor
 ```
 
 ## Configuration
