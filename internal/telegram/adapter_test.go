@@ -5,36 +5,63 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"sync"
 	"testing"
+	"time"
 
 	gogram "github.com/amarnathcjd/gogram/telegram"
 )
 
-func TestGogramEventRouterRequiresAnonymousFunctionTypes(t *testing.T) {
-	client, err := gogram.NewClient(gogram.ClientConfig{AppID: 6, AppHash: "test", NoUpdates: false, NoPreconnect: true})
+func TestGogramEventRouterRejectsNamedHandler(t *testing.T) {
+	client, err := gogram.NewClient(gogram.ClientConfig{AppID: 6, AppHash: "test", NoUpdates: false, NoPreconnect: true, DisableCache: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	namedMessageHandler := gogram.MessageHandler(func(*gogram.NewMessage) error { return nil })
-	if handle := client.On(gogram.OnNewMessage, namedMessageHandler); handle != nil {
-		t.Fatal("gogram accepted a named MessageHandler through its any-based router; this would hide the compatibility bug")
+	defer client.Stop()
+	named := gogram.MessageHandler(func(*gogram.NewMessage) error { return nil })
+	if handle := client.On(gogram.OnNewMessage, named); handle != nil {
+		t.Fatal("named handler unexpectedly accepted by variadic router")
 	}
-	if handle := client.On(gogram.OnNewMessage, func(*gogram.NewMessage) error { return nil }); handle == nil {
-		t.Fatal("gogram rejected the anonymous message handler used by the adapter")
-	}
-	client = nil
-	client, err = gogram.NewClient(gogram.ClientConfig{AppID: 6, AppHash: "test", NoUpdates: false, NoPreconnect: true})
+}
+
+func TestProductionRegistrationDispatchesShortMessage(t *testing.T) {
+	client, err := gogram.NewClient(gogram.ClientConfig{AppID: 6, AppHash: "test", NoUpdates: false, NoPreconnect: true, DisableCache: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	namedCallbackHandler := gogram.CallbackHandler(func(*gogram.CallbackQuery) error { return nil })
-	if handle := client.AddCallbackHandler(string(gogram.OnCallbackQuery), namedCallbackHandler); handle == nil {
-		t.Fatal("gogram direct callback registration rejected the adapter handler")
+	defer client.Stop()
+	var mu sync.Mutex
+	called := false
+	got := Inbound{}
+	messageHandler := func(m *gogram.NewMessage) error {
+		if m == nil || m.Message == nil || m.Message.Out || !m.IsPrivate() {
+			return nil
+		}
+		mu.Lock()
+		got = inboundFromMessage(m)
+		called = true
+		mu.Unlock()
+		return nil
 	}
-	namedMessageHandler = gogram.MessageHandler(func(*gogram.NewMessage) error { return nil })
-	if handle := client.AddMessageHandler(string(gogram.OnNewMessage), namedMessageHandler); handle == nil {
-		t.Fatal("gogram direct message registration rejected the adapter handler")
+	if handle := client.On(gogram.OnNewMessage, messageHandler); handle == nil {
+		t.Fatal("gogram rejected the direct production message handler")
 	}
+	client.Cache.UpdatePeersToCache([]gogram.User{&gogram.UserObj{ID: 7, AccessHash: 11}}, nil)
+	gogram.HandleIncomingUpdates(&gogram.UpdateShortMessage{ID: 1, UserID: 7, Date: 1, Message: "/start"}, client)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		wasCalled, in := called, got
+		mu.Unlock()
+		if wasCalled {
+			if in.Text != "/start" || in.SenderID != 7 || in.ChatID != 7 {
+				t.Fatalf("unexpected inbound: %+v", in)
+			}
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("production message handler did not run for incoming private /start")
 }
 
 func TestReusableReferenceRoundTripAndKindSafety(t *testing.T) {
