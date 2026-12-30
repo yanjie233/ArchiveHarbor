@@ -413,18 +413,16 @@ func (a *App) Deliver(ctx context.Context, t Task, password, mode string, items 
 			break
 		}
 		item.Caption = ui.HistoryCaption(t.Name, t.UserID, password)
-		history, e := a.bot.SendMedia(ctx, a.cfg.Telegram.HistoryChannelID, item, nil, nil)
+		_, e := a.bot.SendMedia(ctx, a.cfg.Telegram.HistoryChannelID, item, nil, nil)
 		if e != nil {
 			if first == nil {
 				first = e
 			}
 			continue
 		}
-		if mode == "preview" {
-			_, e = a.bot.Reuse(ctx, t.UserID, history, "")
-		} else {
-			_, e = a.bot.SendMedia(ctx, t.UserID, item, nil, nil)
-		}
+		// Private messages from Bot API may not populate the MTProto peer cache;
+		// use a fresh Bot API file upload for the private copy.
+		_, e = a.bot.SendMedia(ctx, t.UserID, item, nil, nil)
 		if e != nil && first == nil {
 			first = e
 		}

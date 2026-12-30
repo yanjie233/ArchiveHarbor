@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -61,15 +61,17 @@ type Inbound struct {
 	MIMEType         string
 	Size             int64
 	MediaKind        string
+	BotAPIFileID     string
 	Document         *DocumentReference
 	Photo            *PhotoReference
 }
 type Callback struct {
-	QueryID   int64
-	SenderID  int64
-	MessageID int32
-	ChatID    int64
-	Data      []byte
+	QueryID    int64
+	APIQueryID string
+	SenderID   int64
+	MessageID  int32
+	ChatID     int64
+	Data       []byte
 }
 type Handlers struct {
 	Message  func(context.Context, Inbound)
@@ -115,6 +117,7 @@ type Gate interface{ Wait(context.Context) error }
 type Adapter struct {
 	cfg     Config
 	client  *gogram.Client
+	api     *botAPI
 	mu      sync.RWMutex
 	started bool
 }
@@ -123,11 +126,11 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.APIID <= 0 || cfg.APIHash == "" || cfg.BotToken == "" || cfg.ChannelID == 0 || cfg.RequiredChannelID == 0 || cfg.SessionPath == "" {
 		return nil, errors.New("telegram api credentials, bot token, channel id and session path are required")
 	}
-	client, err := gogram.NewClient(gogram.ClientConfig{AppID: cfg.APIID, AppHash: cfg.APIHash, Session: cfg.SessionPath, SessionName: "archiveharbor", NoUpdates: false, NoPreconnect: true})
+	client, err := gogram.NewClient(gogram.ClientConfig{AppID: cfg.APIID, AppHash: cfg.APIHash, Session: cfg.SessionPath, SessionName: "archiveharbor", NoUpdates: true, NoPreconnect: true})
 	if err != nil {
 		return nil, fmt.Errorf("create Telegram client: %w", err)
 	}
-	return &Adapter{cfg: cfg, client: client}, nil
+	return &Adapter{cfg: cfg, client: client, api: newBotAPI(cfg.BotToken)}, nil
 }
 
 func (a *Adapter) Start(ctx context.Context, handlers Handlers) error {
@@ -141,38 +144,6 @@ func (a *Adapter) Start(ctx context.Context, handlers Handlers) error {
 	}
 	a.started = true
 	a.mu.Unlock()
-	if handlers.Message != nil {
-		messageHandler := func(m *gogram.NewMessage) error {
-			if m == nil || m.Message == nil || m.Message.Out || !m.IsPrivate() {
-				return nil
-			}
-			in := inboundFromMessage(m)
-			handlers.Message(ctx, in)
-			return nil
-		}
-		if handle := a.client.AddMessageHandler(string(gogram.OnNewMessage), messageHandler); handle == nil {
-			a.mu.Lock()
-			a.started = false
-			a.mu.Unlock()
-			return errors.New("gogram rejected private message handler")
-		}
-	}
-	if handlers.Callback != nil {
-		callbackHandler := func(q *gogram.CallbackQuery) error {
-			if q == nil || q.OriginalUpdate == nil || !q.IsPrivate() {
-				return nil
-			}
-			_, _ = a.client.AnswerCallbackQuery(q.QueryID, "")
-			handlers.Callback(ctx, Callback{QueryID: q.QueryID, SenderID: q.GetSenderID(), MessageID: q.OriginalUpdate.MsgID, ChatID: q.GetChatID(), Data: append([]byte(nil), q.OriginalUpdate.Data...)})
-			return nil
-		}
-		if handle := a.client.AddCallbackHandler(string(gogram.OnCallbackQuery), callbackHandler); handle == nil {
-			a.mu.Lock()
-			a.started = false
-			a.mu.Unlock()
-			return errors.New("gogram rejected private callback handler")
-		}
-	}
 	if err := a.client.ConnectBot(a.cfg.BotToken); err != nil {
 		a.mu.Lock()
 		a.started = false
@@ -183,12 +154,25 @@ func (a *Adapter) Start(ctx context.Context, handlers Handlers) error {
 		a.mu.Lock()
 		a.started = false
 		a.mu.Unlock()
-		return fmt.Errorf("start Telegram updates: %w", err)
+		return fmt.Errorf("start Telegram MTProto client: %w", err)
 	}
+	if err := a.api.clearWebhook(ctx); err != nil {
+		a.mu.Lock()
+		a.started = false
+		a.mu.Unlock()
+		return fmt.Errorf("prepare Telegram Bot API polling: %w", err)
+	}
+	go func() {
+		if err := a.api.poll(ctx, handlers); err != nil {
+			slog.Error("Telegram Bot API polling stopped", "error", err)
+		}
+	}()
 	go func() { <-ctx.Done(); _ = a.client.Stop(); a.mu.Lock(); a.started = false; a.mu.Unlock() }()
 	return nil
 }
-func (a *Adapter) Close() error { return a.client.Stop() }
+func (a *Adapter) Close() error {
+	return a.client.Stop()
+}
 
 // SetCommands publishes bot commands to a chosen MTProto command scope.
 func (a *Adapter) SetCommands(ctx context.Context, scope gogram.BotCommandScope, commands []Command) error {
@@ -198,21 +182,12 @@ func (a *Adapter) SetCommands(ctx context.Context, scope gogram.BotCommandScope,
 	if scope == nil {
 		return errors.New("bot command scope is required")
 	}
-	items := make([]*gogram.BotCommand, 0, len(commands))
-	for _, c := range commands {
-		if c.Name == "" || c.Description == "" {
+	for _, command := range commands {
+		if command.Name == "" || command.Description == "" {
 			return errors.New("command name and description are required")
 		}
-		items = append(items, &gogram.BotCommand{Command: c.Name, Description: c.Description})
 	}
-	ok, err := a.client.BotsSetBotCommands(scope, "en", items)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return errors.New("Telegram declined bot command registration")
-	}
-	return nil
+	return a.api.setCommands(ctx, commands)
 }
 
 // Check verifies Telegram authorization, channel access, and send permission without sending a message.
@@ -272,6 +247,9 @@ func (a *Adapter) SendText(ctx context.Context, peer int64, text string, rows []
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	if peer > 0 {
+		return a.api.sendText(ctx, peer, text, rows)
+	}
 	opts := &gogram.SendOptions{ParseMode: "", LinkPreview: false}
 	if len(rows) > 0 {
 		opts.ReplyMarkup = buildMarkup(rows)
@@ -286,6 +264,9 @@ func (a *Adapter) EditText(ctx context.Context, peer int64, id int32, text strin
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if peer > 0 {
+		return a.api.editText(ctx, peer, id, text, rows)
+	}
 	opts := &gogram.SendOptions{ParseMode: "", LinkPreview: false}
 	opts.ReplyMarkup = buildMarkup(rows)
 	_, err := a.client.EditMessage(peer, id, text, opts)
@@ -294,6 +275,15 @@ func (a *Adapter) EditText(ctx context.Context, peer int64, id int32, text strin
 func (a *Adapter) Delete(ctx context.Context, peer int64, ids ...int32) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if peer > 0 {
+		for _, id := range ids {
+			var ok bool
+			if err := a.api.call(ctx, "deleteMessage", map[string]any{"chat_id": peer, "message_id": id}, &ok); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	_, err := a.client.DeleteMessages(peer, ids)
 	return err
@@ -306,41 +296,15 @@ func (a *Adapter) IsMember(ctx context.Context, channelID, userID int64) (bool, 
 	if channelID == 0 || userID <= 0 {
 		return false, errors.New("channelID and userID must be non-zero/positive")
 	}
-	channel, err := a.client.ResolvePeer(channelID)
-	if err != nil {
-		return false, fmt.Errorf("resolve channel: %w", err)
-	}
-	input, ok := channel.(*gogram.InputPeerChannel)
-	if !ok {
-		return false, fmt.Errorf("resolve channel: peer %T is not a channel", channel)
-	}
-	user, err := a.client.ResolvePeer(userID)
-	if err != nil {
-		return false, fmt.Errorf("resolve user: %w", err)
-	}
-	result, err := a.client.ChannelsGetParticipant(&gogram.InputChannelObj{ChannelID: input.ChannelID, AccessHash: input.AccessHash}, user)
-	if err != nil {
-		if strings.Contains(strings.ToUpper(err.Error()), "USER_NOT_PARTICIPANT") || strings.Contains(strings.ToUpper(err.Error()), "PARTICIPANT_ID_INVALID") {
-			return false, nil
-		}
-		return false, fmt.Errorf("check channel membership: %w", err)
-	}
-	if result == nil {
-		return false, errors.New("check channel membership: empty API result")
-	}
-	switch result.Participant.(type) {
-	case *gogram.ChannelParticipantLeft, *gogram.ChannelParticipantBanned:
-		return false, nil
-	case *gogram.ChannelParticipantSelf, *gogram.ChannelParticipantAdmin, *gogram.ChannelParticipantCreator, *gogram.ChannelParticipantObj:
-		return true, nil
-	default:
-		return false, fmt.Errorf("check channel membership: unknown participant type %T", result.Participant)
-	}
+	return a.api.isMember(ctx, channelID, userID)
 }
 
 func (a *Adapter) Download(ctx context.Context, source Inbound, dst string, progress Progress, gate Gate) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if source.Document == nil && source.BotAPIFileID != "" {
+		return a.api.download(ctx, source.BotAPIFileID, dst, progress, gate, source.Size)
 	}
 	if source.Document == nil {
 		return errors.New("source has no downloadable document")
@@ -444,6 +408,16 @@ func (w *gatedWriterAt) WriteAt(p []byte, off int64) (int, error) {
 func (a *Adapter) SendMedia(ctx context.Context, peer int64, item MediaItem, progress Progress, gate Gate) (Receipt, error) {
 	if err := ctx.Err(); err != nil {
 		return Receipt{}, err
+	}
+	if peer > 0 {
+		kind, err := outgoingKind(item)
+		if err != nil {
+			return Receipt{}, err
+		}
+		if kind == MediaPhoto {
+			return a.api.sendPhoto(ctx, peer, item)
+		}
+		return a.api.sendDocument(ctx, peer, item)
 	}
 	kind, err := outgoingKind(item)
 	if err != nil {
@@ -574,6 +548,9 @@ func (a *Adapter) Reuse(ctx context.Context, peer int64, receipt Receipt, captio
 	if err := ctx.Err(); err != nil {
 		return Receipt{}, err
 	}
+	if peer > 0 {
+		return Receipt{}, errors.New("private media reuse is disabled; send a fresh file with Bot API")
+	}
 	var ref ReusableReference
 	if err := json.Unmarshal([]byte(receipt.Ref), &ref); err != nil {
 		return Receipt{}, err
@@ -600,6 +577,9 @@ func (a *Adapter) Reuse(ctx context.Context, peer int64, receipt Receipt, captio
 func (a *Adapter) ReuseAlbum(ctx context.Context, peer int64, receipts []Receipt, captions []string) ([]Receipt, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if peer > 0 {
+		return nil, errors.New("private media reuse is disabled; send fresh files with Bot API")
 	}
 	if len(receipts) < 2 || len(receipts) > 10 {
 		return nil, errors.New("album must contain 2 to 10 items")
