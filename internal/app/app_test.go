@@ -71,6 +71,20 @@ func (s *fakeBackend) Process(context.Context, Task, string, string) ([]telegram
 	return nil, 0, nil
 }
 func (s *fakeBackend) Finish(context.Context, string, int64, error) error { return nil }
+func TestSecondArchiveCannotOverwritePendingChoice(t *testing.T) {
+	bot := &fakeBot{members: true}
+	backend := &fakeBackend{}
+	cfg := config.Default()
+	cfg.Telegram.RequiredChannelID = -100
+	a := New(cfg, bot, backend)
+	file := telegram.Inbound{SenderID: 7, ChatID: 7, Filename: "archive.zip", MediaKind: telegram.MediaDocument, Document: &telegram.DocumentReference{ID: 1}}
+	a.HandleMessage(context.Background(), file)
+	a.HandleMessage(context.Background(), file)
+	if backend.starts != 1 || !strings.Contains(bot.texts[len(bot.texts)-1], "已有压缩包任务") {
+		t.Fatalf("pending task was overwritten: starts=%d texts=%v", backend.starts, bot.texts)
+	}
+}
+
 func TestPasswordChoicesQueueOnlyWhenResolvedAndMembershipGatesFiles(t *testing.T) {
 	bot := &fakeBot{members: true}
 	backend := &fakeBackend{}

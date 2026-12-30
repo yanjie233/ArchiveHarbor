@@ -30,7 +30,7 @@ The previous CPU compatibility failure was caused by the released binary being b
 ```sh
 go test -race ./...
 go vet ./...
-go build -trimpath -ldflags='-s -w -X main.version=0.1.4' -o dist/archiveharbor-linux-amd64 ./cmd/archiveharbor
+go build -trimpath -ldflags='-s -w -X main.version=0.1.5' -o dist/archiveharbor-linux-amd64 ./cmd/archiveharbor
 ```
 
 ## Configuration
@@ -60,7 +60,7 @@ Passwords stay in process memory for the active task and are omitted from SQLite
 
 ## Release status
 
-`v0.1.0-beta` is an initial beta. The legacy Python service is separate and remains unchanged. Validate with a dedicated Telegram bot and test channels before using real users or replacing any service.
+`v0.1.5` contains the post-v0.1.4 Telegram handler fix plus lifecycle, disk accounting, media safety, and configuration validation fixes. The legacy Python service is separate and remains unchanged. Validate with a dedicated Telegram bot and test channels before using real users or replacing any service.
 
 ## License
 

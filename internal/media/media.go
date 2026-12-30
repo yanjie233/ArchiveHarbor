@@ -153,15 +153,30 @@ func (p Processor) process(ctx context.Context, name string, mode Mode, dir stri
 	case strings.HasPrefix(mime, "image/") && (mime == "image/jpeg" || mime == "image/png" || mime == "image/webp"):
 		var decoded image.Image
 		if mime == "image/webp" {
-			if o.FFmpeg == "" {
+			// Do not ask ffmpeg to fully decode untrusted dimensions before checking
+			// the pixel budget. If ffprobe is unavailable, keep the file lossless.
+			if o.FFmpeg == "" || o.FFprobe == "" {
 				return item, nil
 			}
-			tmp := filepath.Join(dir, filepath.Base(name)+".decode.png")
+			w, h, err := probeImageDimensions(ctx, o.FFprobe, name)
+			if err != nil || !validImageDimensions(w, h) {
+				return item, nil
+			}
+			tmp := outputPath(dir, name, ".decode.png")
 			if err := run(ctx, o.FFmpeg, "-v", "error", "-i", name, "-frames:v", "1", "-y", tmp); err != nil {
 				return item, nil
 			}
 			defer os.Remove(tmp)
 			f, err := os.Open(tmp)
+			if err != nil {
+				return item, nil
+			}
+			cfg, _, cfgErr := image.DecodeConfig(f)
+			f.Close()
+			if cfgErr != nil || !validImageDimensions(cfg.Width, cfg.Height) {
+				return item, nil
+			}
+			f, err = os.Open(tmp)
 			if err != nil {
 				return item, nil
 			}
@@ -180,7 +195,7 @@ func (p Processor) process(ctx context.Context, name string, mode Mode, dir stri
 			if err != nil {
 				return item, nil
 			}
-			if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > 100_000_000 {
+			if !validImageDimensions(cfg.Width, cfg.Height) {
 				return item, nil
 			}
 			f, err = os.Open(name)
@@ -225,7 +240,7 @@ func (p Processor) process(ctx context.Context, name string, mode Mode, dir stri
 		if int64(len(out)) > o.MaxImageBytes {
 			return item, nil
 		}
-		target := filepath.Join(dir, filepath.Base(name)+".preview.jpg")
+		target := outputPath(dir, name, ".preview.jpg")
 		if err = os.WriteFile(target, out, 0600); err != nil {
 			return item, err
 		}
@@ -254,6 +269,37 @@ func isVideoExt(e string) bool {
 	}
 	return false
 }
+func validImageDimensions(w, h int) bool {
+	const maxPixels int64 = 100_000_000
+	return w > 0 && h > 0 && int64(w) <= maxPixels/int64(h)
+}
+
+func probeImageDimensions(ctx context.Context, ffprobe, path string) (int, int, error) {
+	cmd := exec.CommandContext(ctx, ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", path)
+	data, err := cmd.Output()
+	if err != nil {
+		return 0, 0, err
+	}
+	var result struct {
+		Streams []struct {
+			Width  int `json:"width"`
+			Height int `json:"height"`
+		} `json:"streams"`
+	}
+	if err = json.Unmarshal(data, &result); err != nil {
+		return 0, 0, err
+	}
+	if len(result.Streams) == 0 {
+		return 0, 0, fmt.Errorf("ffprobe returned no image stream")
+	}
+	return result.Streams[0].Width, result.Streams[0].Height, nil
+}
+
+func outputPath(dir, source, suffix string) string {
+	sum := sha256.Sum256([]byte(filepath.Clean(source)))
+	return filepath.Join(dir, fmt.Sprintf("%s.%x%s", filepath.Base(source), sum[:6], suffix))
+}
+
 func run(ctx context.Context, bin string, args ...string) error {
 	c := exec.CommandContext(ctx, bin, args...)
 	c.Stdout = io.Discard
@@ -319,7 +365,7 @@ func processVideo(ctx context.Context, it Item, name, dir string, o Options) (It
 		return it, nil
 	}
 	if o.FFmpeg != "" {
-		thumb := filepath.Join(dir, filepath.Base(name)+".thumb.jpg")
+		thumb := outputPath(dir, name, ".thumb.jpg")
 		for _, q := range []int{5, 10, 15} {
 			filter := fmt.Sprintf("scale=w='if(gte(iw,ih),min(%d,iw),-2)':h='if(gte(iw,ih),-2,min(%d,ih))'", o.ThumbnailWidth, o.ThumbnailWidth)
 			e := run(ctx, o.FFmpeg, "-v", "error", "-threads", "1", "-i", name, "-frames:v", "1", "-vf", filter, "-q:v", fmt.Sprint(q), "-y", thumb)
@@ -340,7 +386,7 @@ func processVideo(ctx context.Context, it Item, name, dir string, o Options) (It
 		if (v.CodecName != "h264" && v.CodecName != "hevc") || (a != nil && a.CodecName != "aac") {
 			return it, nil
 		}
-		target := filepath.Join(dir, strings.TrimSuffix(filepath.Base(name), filepath.Ext(name))+".preview.mp4")
+		target := outputPath(dir, name, ".preview.mp4")
 		if run(ctx, o.FFmpeg, "-v", "error", "-i", name, "-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-movflags", "+faststart", "-threads", "1", "-y", target) == nil {
 			it.Path = target
 		} else {
@@ -359,17 +405,16 @@ func resizeLanczos(src image.Image, long int) *image.RGBA {
 	w, h := b.Dx(), b.Dy()
 	scale := math.Min(1, float64(long)/float64(max(w, h)))
 	nw, nh := max(1, int(math.Round(float64(w)*scale))), max(1, int(math.Round(float64(h)*scale)))
-	tmp := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	tmp := image.NewRGBA(image.Rect(0, 0, nw, h))
 	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
-	for y := 0; y < nh; y++ {
-		sy := (float64(y)+.5)/float64(nh)*float64(h) - .5
+	for y := 0; y < h; y++ {
 		for x := 0; x < nw; x++ {
 			cx := (float64(x)+.5)/float64(nw)*float64(w) - .5
 			var r, g, bl, a, ws float64
 			for i := int(math.Floor(cx)) - 3; i <= int(math.Floor(cx))+4; i++ {
 				ix := min(max(i, 0), w-1)
 				weight := lanczos((float64(i) - cx) * math.Min(1, float64(nw)/float64(w)))
-				c := src.At(b.Min.X+ix, b.Min.Y+min(max(int(math.Round(sy)), 0), h-1))
+				c := src.At(b.Min.X+ix, b.Min.Y+y)
 				cr, cg, cb, ca := c.RGBA()
 				r += float64(cr) * weight
 				g += float64(cg) * weight
@@ -387,7 +432,7 @@ func resizeLanczos(src image.Image, long int) *image.RGBA {
 		for x := 0; x < nw; x++ {
 			var r, g, bl, a, ws float64
 			for i := int(math.Floor(cy)) - 3; i <= int(math.Floor(cy))+4; i++ {
-				iy := min(max(i, 0), nh-1)
+				iy := min(max(i, 0), h-1)
 				weight := lanczos((float64(i) - cy) * math.Min(1, float64(nh)/float64(h)))
 				rr, gg, bb, aa := tmp.At(x, iy).RGBA()
 				r += float64(rr) * weight

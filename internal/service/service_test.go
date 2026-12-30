@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"testing"
+	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/yanjie233/ArchiveHarbor/internal/billing"
@@ -109,8 +110,12 @@ func TestRecoveryPreservesPasswordPromptAndQueuedTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pt.State != "password_input" {
-		t.Fatalf("prompt was changed: %s", pt.State)
+	if pt.State != "cancelled" || pt.SettlementStatus != "refunded" {
+		t.Fatalf("unrecoverable prompt task was not refunded: state=%s settlement=%s", pt.State, pt.SettlementStatus)
+	}
+	balance, err := store.Balance(ctx, 4, "daily", "", time.Now())
+	if err != nil || balance.Locked != 1 {
+		t.Fatalf("only the active queued task should remain locked: balance=%+v err=%v", balance, err)
 	}
 	qt, err := store.GetTask(ctx, queued.ID)
 	if err != nil {

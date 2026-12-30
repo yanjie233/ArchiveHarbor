@@ -31,11 +31,12 @@ var (
 )
 
 type Config struct {
-	APIID       int32
-	APIHash     string
-	BotToken    string
-	ChannelID   int64
-	SessionPath string
+	APIID             int32
+	APIHash           string
+	BotToken          string
+	ChannelID         int64
+	RequiredChannelID int64
+	SessionPath       string
 }
 
 type Command struct {
@@ -119,7 +120,7 @@ type Adapter struct {
 }
 
 func New(cfg Config) (*Adapter, error) {
-	if cfg.APIID <= 0 || cfg.APIHash == "" || cfg.BotToken == "" || cfg.ChannelID == 0 || cfg.SessionPath == "" {
+	if cfg.APIID <= 0 || cfg.APIHash == "" || cfg.BotToken == "" || cfg.ChannelID == 0 || cfg.RequiredChannelID == 0 || cfg.SessionPath == "" {
 		return nil, errors.New("telegram api credentials, bot token, channel id and session path are required")
 	}
 	client, err := gogram.NewClient(gogram.ClientConfig{AppID: cfg.APIID, AppHash: cfg.APIHash, Session: cfg.SessionPath, SessionName: "archiveharbor", NoUpdates: false, NoPreconnect: true})
@@ -150,6 +151,9 @@ func (a *Adapter) Start(ctx context.Context, handlers Handlers) error {
 			return nil
 		}
 		if handle := a.client.AddMessageHandler(string(gogram.OnNewMessage), messageHandler); handle == nil {
+			a.mu.Lock()
+			a.started = false
+			a.mu.Unlock()
 			return errors.New("gogram rejected private message handler")
 		}
 	}
@@ -163,6 +167,9 @@ func (a *Adapter) Start(ctx context.Context, handlers Handlers) error {
 			return nil
 		}
 		if handle := a.client.AddCallbackHandler(string(gogram.OnCallbackQuery), callbackHandler); handle == nil {
+			a.mu.Lock()
+			a.started = false
+			a.mu.Unlock()
 			return errors.New("gogram rejected private callback handler")
 		}
 	}
@@ -227,6 +234,17 @@ func (a *Adapter) Check(ctx context.Context) error {
 	if _, err := a.client.ChannelsGetFullChannel(&gogram.InputChannelObj{ChannelID: channel.ChannelID, AccessHash: channel.AccessHash}); err != nil {
 		return fmt.Errorf("inspect configured channel: %w", err)
 	}
+	requiredPeer, err := a.client.ResolvePeer(a.cfg.RequiredChannelID)
+	if err != nil {
+		return fmt.Errorf("resolve required membership channel: %w", err)
+	}
+	required, ok := requiredPeer.(*gogram.InputPeerChannel)
+	if !ok {
+		return fmt.Errorf("required peer %T is not a channel", requiredPeer)
+	}
+	if _, err := a.client.ChannelsGetFullChannel(&gogram.InputChannelObj{ChannelID: required.ChannelID, AccessHash: required.AccessHash}); err != nil {
+		return fmt.Errorf("inspect required membership channel: %w", err)
+	}
 	me, err := a.client.GetMe()
 	if err != nil {
 		return fmt.Errorf("get bot identity: %w", err)
@@ -239,7 +257,12 @@ func (a *Adapter) Check(ctx context.Context) error {
 		return errors.New("check bot channel role: empty API result")
 	}
 	switch participant.Participant.(type) {
-	case *gogram.ChannelParticipantAdmin, *gogram.ChannelParticipantCreator:
+	case *gogram.ChannelParticipantAdmin:
+		if participant.Participant.(*gogram.ChannelParticipantAdmin).AdminRights == nil || !participant.Participant.(*gogram.ChannelParticipantAdmin).AdminRights.PostMessages {
+			return errors.New("bot must have channel post permission")
+		}
+		return nil
+	case *gogram.ChannelParticipantCreator:
 		return nil
 	default:
 		return fmt.Errorf("bot must be a channel admin; got %T", participant.Participant)

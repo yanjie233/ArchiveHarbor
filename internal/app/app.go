@@ -116,17 +116,40 @@ func (a *App) HandleMessage(ctx context.Context, in telegram.Inbound) {
 	a.mu.Lock()
 	p, waiting := a.pending[in.SenderID]
 	a.mu.Unlock()
-	if waiting && p.phase == "password" && in.Text != "" && len(in.Text) <= 256 {
+	if waiting && (p.phase == "choice" || p.phase == "password") && in.Document != nil {
+		_, _ = a.bot.SendText(ctx, in.ChatID, "当前已有压缩包任务，请先处理或取消它，再发送下一个压缩包。", nil)
+		return
+	}
+	if waiting && p.phase == "password" {
+		if in.Text == "" {
+			if in.Document != nil {
+				_, _ = a.bot.SendText(ctx, in.ChatID, "请先回复当前密码提示；当前任务处理完后再发送下一个压缩包。", nil)
+			}
+			return
+		}
+		if len(in.Text) > 256 {
+			_, _ = a.bot.SendText(ctx, in.ChatID, "密码过长，请重新输入（最多 256 个字符）。", nil)
+			return
+		}
 		if in.ReplyToMessageID != p.promptID {
 			_, _ = a.bot.SendText(ctx, in.ChatID, "请回复机器人的密码提示消息输入密码。", nil)
 			return
 		}
-		if a.service.Queue(ctx, p.task.ID, "yes", in.Text) == nil {
+		if err := a.service.Queue(ctx, p.task.ID, "yes", in.Text); err != nil {
+			if cancelErr := a.service.Cancel(context.Background(), p.task.ID); cancelErr != nil {
+				_, _ = a.bot.SendText(ctx, in.ChatID, "密码任务暂时无法排队，请联系管理员；未确认退费。", nil)
+			} else {
+				_, _ = a.bot.SendText(ctx, in.ChatID, "密码任务已失效或超时，额度已退还，请重新发送压缩包。", nil)
+			}
 			a.mu.Lock()
 			delete(a.pending, in.SenderID)
 			a.mu.Unlock()
-			_, _ = a.bot.SendText(ctx, in.ChatID, "已收到密码，任务已排队。", nil)
+			return
 		}
+		a.mu.Lock()
+		delete(a.pending, in.SenderID)
+		a.mu.Unlock()
+		_, _ = a.bot.SendText(ctx, in.ChatID, "已收到密码，任务已排队。", nil)
 		return
 	}
 	if in.Document == nil {
@@ -140,7 +163,13 @@ func (a *App) HandleMessage(ctx context.Context, in telegram.Inbound) {
 	a.mu.Lock()
 	a.pending[in.SenderID] = pending{task: task, phase: "choice"}
 	a.mu.Unlock()
-	_, _ = a.bot.SendText(ctx, in.ChatID, ui.PasswordQuestion, []telegram.ButtonRow{{{Text: "有密码", Data: "password:yes:" + task.ID}, {Text: "无密码", Data: "password:no:" + task.ID}}, {{Text: "跳过", Data: "password:skip:" + task.ID}, {Text: "取消", Data: "password:cancel:" + task.ID}}})
+	if _, err = a.bot.SendText(ctx, in.ChatID, ui.PasswordQuestion, passwordQuestion(task.ID)); err != nil {
+		a.mu.Lock()
+		delete(a.pending, in.SenderID)
+		a.mu.Unlock()
+		_ = a.service.Cancel(context.Background(), task.ID)
+		_, _ = a.bot.SendText(ctx, in.ChatID, "无法显示密码选项，任务已取消并退还预占额度。", nil)
+	}
 }
 func (a *App) HandleCallback(ctx context.Context, cb telegram.Callback) {
 	if cb.SenderID <= 0 || cb.ChatID <= 0 || !a.member(ctx, cb.SenderID, cb.ChatID) {
@@ -210,13 +239,26 @@ func (a *App) choose(ctx context.Context, cb telegram.Callback, choice, id strin
 		a.pending[cb.SenderID] = v
 		a.mu.Unlock()
 	case "no", "skip":
-		if a.service.ChoosePassword(ctx, id, choice, "") == nil && a.service.Queue(ctx, id, choice, "") == nil {
-			a.mu.Lock()
-			delete(a.pending, cb.SenderID)
-			a.mu.Unlock()
-			_ = a.bot.EditText(ctx, cb.ChatID, cb.MessageID, "任务已排队。", nil)
+		if err := a.service.ChoosePassword(ctx, id, choice, ""); err != nil {
+			_ = a.bot.EditText(ctx, cb.ChatID, cb.MessageID, "任务状态已失效，请重新发送压缩包。", nil)
+			return
 		}
+		if err := a.service.Queue(ctx, id, choice, ""); err != nil {
+			if cancelErr := a.service.Cancel(context.Background(), id); cancelErr != nil {
+				_ = a.bot.EditText(ctx, cb.ChatID, cb.MessageID, "任务暂时无法排队，请联系管理员；未确认退费。", nil)
+			} else {
+				_ = a.bot.EditText(ctx, cb.ChatID, cb.MessageID, "任务无法排队，额度已退还。", nil)
+			}
+			return
+		}
+		a.mu.Lock()
+		delete(a.pending, cb.SenderID)
+		a.mu.Unlock()
+		_ = a.bot.EditText(ctx, cb.ChatID, cb.MessageID, "任务已排队。", nil)
 	case "cancel":
+		if pauser, supported := a.service.(interface{ Pause(string) }); supported {
+			pauser.Pause(id)
+		}
 		a.mu.Lock()
 		v.phase = "cancel"
 		v.until = time.Now().Add(time.Minute)
@@ -231,11 +273,18 @@ func (a *App) choose(ctx context.Context, cb telegram.Callback, choice, id strin
 			cur, exists := a.pending[uid]
 			if exists && cur.task.ID == id && cur.phase == "cancel" {
 				delete(a.pending, uid)
+				a.mu.Unlock()
+				_ = a.service.Cancel(context.Background(), id)
+				return
 			}
 			a.mu.Unlock()
 		}(cb.SenderID, id)
 	}
 }
+func passwordQuestion(id string) []telegram.ButtonRow {
+	return []telegram.ButtonRow{{{Text: "有密码", Data: "password:yes:" + id}, {Text: "无密码", Data: "password:no:" + id}}, {{Text: "跳过", Data: "password:skip:" + id}, {Text: "取消", Data: "password:cancel:" + id}}}
+}
+
 func (a *App) cancelPrompt(ctx context.Context, cb telegram.Callback, id string) {
 	_ = a.bot.EditText(ctx, cb.ChatID, cb.MessageID, "确认取消？此确认将在 60 秒后过期。", []telegram.ButtonRow{{{Text: "确认取消", Data: "cancel:confirm:" + id}, {Text: "继续", Data: "cancel:resume:" + id}}})
 }
@@ -261,7 +310,10 @@ func (a *App) resume(ctx context.Context, cb telegram.Callback, id string) {
 	}
 	a.mu.Unlock()
 	if ok && v.task.ID == id {
-		_ = a.bot.EditText(ctx, cb.ChatID, cb.MessageID, "任务继续。", nil)
+		if resumer, supported := a.service.(interface{ Resume(string) }); supported {
+			resumer.Resume(id)
+		}
+		_ = a.bot.EditText(ctx, cb.ChatID, cb.MessageID, "任务继续。", passwordQuestion(id))
 	}
 }
 func (a *App) requestCancel(ctx context.Context, cb telegram.Callback, id string) {

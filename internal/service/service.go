@@ -224,7 +224,10 @@ func (e *Engine) Queue(ctx context.Context, tid, choice, password string) error 
 		e.mu.Unlock()
 		return err
 	}
-	if e.root != nil {
+	e.mu.Lock()
+	rootReady := e.root != nil
+	e.mu.Unlock()
+	if rootReady {
 		e.submit(tid)
 	}
 	return nil
@@ -565,7 +568,9 @@ func (e *Engine) process(ctx context.Context, t app.Task, mode, password string)
 		return nil, charged, err
 	}
 	if e.disk != nil {
-		if err = e.disk.Reserve(t.ID, bt.ArchiveBytes+p.TotalBytes); err != nil {
+		// The archive has already been downloaded, so its bytes are reflected
+		// in statfs free space. Only reserve future extraction output here.
+		if err = e.disk.Reserve(t.ID, p.TotalBytes); err != nil {
 			return nil, charged, err
 		}
 	}
@@ -609,12 +614,29 @@ func (e *Engine) recover(ctx context.Context) error {
 		}
 		switch t.State {
 		case "queued":
+			// A queued password is held only in memory. Refunding is safer than
+			// rerunning an encrypted archive without its password after restart.
+			if t.PasswordMode == "yes" {
+				if err = e.store.Settle(ctx, t.ID, 0, "refunded", time.Now()); err != nil && !errors.Is(err, billing.ErrAlreadySettled) {
+					return err
+				}
+			}
 		case "downloading", "extracting", "disk_wait", "paused":
+			// Remove partial output before retrying: Extract uses O_EXCL and
+			// cannot safely resume a half-written work directory.
+			if err = os.RemoveAll(filepath.Join(e.cfg.Storage.WorkDir, t.ID)); err != nil {
+				return fmt.Errorf("remove partial task workdir %s: %w", t.ID, err)
+			}
 			if err = e.store.UpdateTask(ctx, t.ID, "queued", t.DownloadedBytes); err != nil {
 				return err
 			}
 		case "password_choice", "password_input":
-			// Keep the task and quota reservation durable while the app collects the password.
+			// Password prompts and entered passwords are process-local UI state.
+			// They cannot be resumed safely after restart, so release their quota
+			// reservation instead of leaving an unreachable locked task forever.
+			if err = e.store.Settle(ctx, t.ID, 0, "refunded", time.Now()); err != nil && !errors.Is(err, billing.ErrAlreadySettled) {
+				return err
+			}
 		default:
 			if err = e.store.Settle(ctx, t.ID, t.DownloadedBytes, "settled", time.Now()); err != nil && !errors.Is(err, billing.ErrAlreadySettled) {
 				return err
@@ -667,7 +689,13 @@ func (e *Engine) runTask(ctx context.Context, id string) error {
 	}
 	password := e.takePassword(id)
 	items, charged, processErr := e.Process(ctx, t, mode, password)
-	defer os.RemoveAll(filepath.Join(e.cfg.Storage.WorkDir, id))
+	defer func() {
+		if cleanupErr := os.RemoveAll(filepath.Join(e.cfg.Storage.WorkDir, id)); cleanupErr != nil {
+			// Cleanup is best effort; the task settlement below remains authoritative.
+			// Keep the failure visible to operators without exposing archive contents.
+			fmt.Printf("archiveharbor: cleanup task %s: %v\n", id, cleanupErr)
+		}
+	}()
 	e.mu.Lock()
 	cancelled := e.cancelled[id]
 	delete(e.cancelled, id)

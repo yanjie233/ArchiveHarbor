@@ -22,7 +22,7 @@ import (
 	"github.com/yanjie233/ArchiveHarbor/internal/telegram"
 )
 
-var version = "0.1.4"
+var version = "0.1.5"
 
 func initializeStore(ctx context.Context, c config.Config) (*sql.DB, *billing.Store, error) {
 	for _, d := range []string{c.Storage.WorkDir, filepath.Dir(c.Storage.Database), filepath.Dir(c.Storage.Session)} {
@@ -73,7 +73,7 @@ func run(ctx context.Context, c config.Config) error {
 		return err
 	}
 	defer db.Close()
-	bot, err := telegram.New(telegram.Config{APIID: c.Telegram.APIID, APIHash: c.Telegram.APIHash, BotToken: c.Telegram.BotToken, ChannelID: c.Telegram.HistoryChannelID, SessionPath: c.Storage.Session})
+	bot, err := telegram.New(telegram.Config{APIID: c.Telegram.APIID, APIHash: c.Telegram.APIHash, BotToken: c.Telegram.BotToken, ChannelID: c.Telegram.HistoryChannelID, RequiredChannelID: c.Telegram.RequiredChannelID, SessionPath: c.Storage.Session})
 	if err != nil {
 		return err
 	}
