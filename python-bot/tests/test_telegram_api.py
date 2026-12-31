@@ -19,6 +19,37 @@ class TelegramRateLimitTests(unittest.TestCase):
         self.api.rate_limiter.cooldown = lambda _seconds: None
         self.api.max_429_retries = 2
 
+    def test_upload_progress_reports_monotonic_bytes_and_completion(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "stream.bin"
+            path.write_bytes(b"a" * (2 * 1024 * 1024 + 17))
+            callbacks = []
+            expected_size = path.stat().st_size
+
+            class Response:
+                status = 200
+
+                def read(self):
+                    return b'{"ok":true,"result":{"message_id":88}}'
+
+            with patch("http.client.HTTPSConnection.putrequest"):
+                with patch("http.client.HTTPSConnection.putheader"):
+                    with patch("http.client.HTTPSConnection.endheaders"):
+                        with patch("http.client.HTTPSConnection.send"):
+                            with patch("http.client.HTTPSConnection.getresponse", return_value=Response()):
+                                with patch("http.client.HTTPSConnection.close"):
+                                    result = self.api.upload(
+                                        "sendDocument",
+                                        {"chat_id": 321, "document": "attach://file"},
+                                        {"file": path},
+                                        progress_callback=lambda done, total: callbacks.append((done, total)),
+                                    )
+        self.assertEqual(result["message_id"], 88)
+        self.assertTrue(callbacks)
+        self.assertEqual(callbacks[0], (0, expected_size))
+        self.assertEqual(callbacks[-1], (expected_size, expected_size))
+        self.assertEqual([done for done, _ in callbacks], sorted(done for done, _ in callbacks))
+
     def test_json_429_extracts_retry_after(self):
         body = json.dumps({
             "ok": False,
@@ -87,7 +118,7 @@ class TelegramRateLimitTests(unittest.TestCase):
             path.write_text("hello")
             calls = []
 
-            def upload_once(_method, _fields, _files):
+            def upload_once(_method, _fields, _files, **_kwargs):
                 calls.append(1)
                 if len(calls) == 1:
                     raise TelegramError("Too Many Requests", error_code=429, retry_after=0)

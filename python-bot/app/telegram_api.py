@@ -197,13 +197,27 @@ class TelegramAPI:
         chunks.append(f"--{boundary}--\r\n".encode())
         return b"".join(chunks), boundary
 
-    def upload(self, method: str, fields: dict[str, Any], files: dict[str, Path]) -> Any:
+    def upload(
+        self,
+        method: str,
+        fields: dict[str, Any],
+        files: dict[str, Path],
+        *,
+        progress_callback: Any = None,
+    ) -> Any:
         return self._retry_request(
-            lambda: self._upload_once(method, fields, files),
+            lambda: self._upload_once(method, fields, files, progress_callback=progress_callback),
             chat_id=fields.get("chat_id"),
         )
 
-    def _upload_once(self, method: str, fields: dict[str, Any], files: dict[str, Path]) -> Any:
+    def _upload_once(
+        self,
+        method: str,
+        fields: dict[str, Any],
+        files: dict[str, Path],
+        *,
+        progress_callback: Any = None,
+    ) -> Any:
         # Stream file bodies instead of reading multi-gigabyte archives into RAM.
         boundary = "----BotBoundary" + secrets.token_hex(12)
         prefix: list[bytes] = []
@@ -219,6 +233,7 @@ class TelegramAPI:
             prefix.append(part)
             total += len(part)
         file_headers: list[tuple[bytes, Path]] = []
+        upload_total = sum(path.stat().st_size for path in files.values())
         for key, path in files.items():
             filename = "".join(ch if ch >= " " and ch not in '\r\n"\\' else "_" for ch in path.name)
             filename = filename[:180] or "file.bin"
@@ -242,6 +257,10 @@ class TelegramAPI:
             conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
             conn.putheader("Content-Length", str(total))
             conn.endheaders()
+            uploaded = 0
+            last_progress = 0.0
+            if progress_callback is not None:
+                progress_callback(0, upload_total)
             for part in prefix:
                 conn.send(part)
             for header, path in file_headers:
@@ -249,7 +268,14 @@ class TelegramAPI:
                 with path.open("rb") as stream:
                     while chunk := stream.read(1024 * 1024):
                         conn.send(chunk)
+                        uploaded += len(chunk)
+                        now = time.monotonic()
+                        if progress_callback is not None and (now - last_progress >= 1.0 or uploaded >= upload_total):
+                            progress_callback(uploaded, upload_total)
+                            last_progress = now
                 conn.send(b"\r\n")
+            if progress_callback is not None:
+                progress_callback(upload_total, upload_total)
             conn.send(ending)
             response = conn.getresponse()
             body = response.read()
@@ -322,7 +348,16 @@ class TelegramAPI:
     def answer_callback(self, callback_query_id: str, text: str = "", **kwargs: Any) -> Any:
         return self.call("answerCallbackQuery", {"callback_query_id": callback_query_id, "text": text, **kwargs})
 
-    def send_file(self, chat_id: int | str, path: Path, kind: str = "document", caption: str = "", **kwargs: Any) -> dict[str, Any]:
+    def send_file(
+        self,
+        chat_id: int | str,
+        path: Path,
+        kind: str = "document",
+        caption: str = "",
+        *,
+        progress_callback: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         fields: dict[str, Any] = {"chat_id": chat_id, **kwargs}
         if caption:
             fields["caption"] = caption
@@ -338,7 +373,7 @@ class TelegramAPI:
             fields["animation"] = "attach://file"
         else:
             raise ValueError(f"Unsupported Telegram media kind: {kind}")
-        return self.upload("send" + kind.title(), fields, {"file": path})
+        return self.upload("send" + kind.title(), fields, {"file": path}, progress_callback=progress_callback)
 
     def send_media_group(
         self,
@@ -347,6 +382,7 @@ class TelegramAPI:
         *,
         media_type: str = "photo",
         caption: str = "",
+        progress_callback: Any = None,
     ) -> list[dict[str, Any]]:
         if not 2 <= len(paths) <= 10:
             raise ValueError("Telegram media groups contain 2-10 items")
@@ -356,9 +392,25 @@ class TelegramAPI:
         if caption:
             media[0]["caption"] = caption
         fields = {"chat_id": chat_id, "media": json.dumps(media)}
-        return self.upload("sendMediaGroup", fields, {f"item{i}": p for i, p in enumerate(paths)})
+        return self.upload(
+            "sendMediaGroup",
+            fields,
+            {f"item{i}": p for i, p in enumerate(paths)},
+            progress_callback=progress_callback,
+        )
 
-    def send_video_with_thumb(self, chat_id: int | str, path: Path, thumb: Path | None, caption: str = "", duration: int | None = None, width: int | None = None, height: int | None = None) -> dict[str, Any]:
+    def send_video_with_thumb(
+        self,
+        chat_id: int | str,
+        path: Path,
+        thumb: Path | None,
+        caption: str = "",
+        duration: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        *,
+        progress_callback: Any = None,
+    ) -> dict[str, Any]:
         fields: dict[str, Any] = {"chat_id": chat_id, "video": "attach://file", "supports_streaming": True}
         if caption:
             fields["caption"] = caption
@@ -372,4 +424,4 @@ class TelegramAPI:
         if thumb and thumb.exists():
             fields["thumbnail"] = "attach://thumb"
             files["thumb"] = thumb
-        return self.upload("sendVideo", fields, files)
+        return self.upload("sendVideo", fields, files, progress_callback=progress_callback)

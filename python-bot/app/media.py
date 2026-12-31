@@ -166,16 +166,41 @@ class MediaSender:
                 return items.get("file_id")
         return None
 
-    def send(self, chat_id: int | str, path: Path, mode: str, caption: str = "", *, file_id: str | None = None) -> tuple[dict, MediaInfo]:
+    def send(
+        self,
+        chat_id: int | str,
+        path: Path,
+        mode: str,
+        caption: str = "",
+        *,
+        file_id: str | None = None,
+        progress_callback=None,
+    ) -> tuple[dict, MediaInfo]:
         info = self.classify(path, mode)
         if file_id:
             # Caller must only pass IDs created through the same Bot API media type.
             media_key = {"photo": "photo", "video": "video", "audio": "audio", "animation": "animation"}.get(info.kind, "document")
             result = self.api.call("send" + media_key.title(), {"chat_id": chat_id, media_key: file_id, **({"caption": caption} if caption else {}), **({"supports_streaming": True} if media_key == "video" else {})})
         elif info.kind == "video" and info.send_path:
-            result = self.api.send_video_with_thumb(chat_id, info.send_path, info.thumbnail, caption, info.duration, info.width, info.height)
+            result = self.api.send_video_with_thumb(
+                chat_id,
+                info.send_path,
+                info.thumbnail,
+                caption,
+                info.duration,
+                info.width,
+                info.height,
+                progress_callback=progress_callback,
+            )
         else:
-            result = self.api.send_file(chat_id, info.send_path or path, info.kind, caption, **({"supports_streaming": True} if info.kind == "video" else {}))
+            result = self.api.send_file(
+                chat_id,
+                info.send_path or path,
+                info.kind,
+                caption,
+                progress_callback=progress_callback,
+                **({"supports_streaming": True} if info.kind == "video" else {}),
+            )
         if isinstance(result, list):
             result = result[0]
         info.file_id = self._extract_file_id(result)

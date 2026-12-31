@@ -327,6 +327,18 @@ class Bot:
         downloaded = int(task.get("downloaded_bytes") or 0)
         self._task_workflows[task_id] = "worker"
         out_dir: Path | None = None
+        upload_progress: dict[str, float | int] = {"start": time.monotonic(), "last_edit": 0.0}
+
+        def update_upload_progress(done: int, total: int, label: str) -> None:
+            context.checkpoint()
+            now = time.monotonic()
+            elapsed = max(0.2, now - float(upload_progress["start"]))
+            task["original_name"] = label
+            task["upload_speed_bytes_per_second"] = int(done / elapsed)
+            if now - float(upload_progress["last_edit"]) < 1.0 and done < total:
+                return
+            upload_progress["last_edit"] = now
+            self._task_progress(task, "上传中", done, total, True)
         try:
             context.checkpoint()
             if not archive_path.is_file() or archive_path.stat().st_size == 0:
@@ -417,7 +429,13 @@ class Bot:
                 for group in image_groups:
                     context.checkpoint()
                     try:
-                        self.api.send_media_group(chat_id, group, media_type="photo")
+                        upload_progress["start"] = time.monotonic()
+                        self.api.send_media_group(
+                            chat_id,
+                            group,
+                            media_type="photo",
+                            progress_callback=lambda done, total, label=group[0].name: update_upload_progress(done, total, label),
+                        )
                         sent_bytes += sum(path.stat().st_size for path in group)
                         self.storage.update_task(task_id, output_bytes=sent_bytes)
                     except TelegramError as exc:
@@ -428,7 +446,14 @@ class Bot:
                             context.checkpoint()
                             relname = path.relative_to(out_dir).as_posix()
                             try:
-                                _, info = sender.send(chat_id, path, PREVIEW_MODE, caption=relname)
+                                upload_progress["start"] = time.monotonic()
+                                _, info = sender.send(
+                                    chat_id,
+                                    path,
+                                    PREVIEW_MODE,
+                                    caption=relname,
+                                    progress_callback=lambda done, total, label=path.name: update_upload_progress(done, total, label),
+                                )
                                 sent_bytes += path.stat().st_size
                                 self.storage.update_task(task_id, output_bytes=sent_bytes)
                                 if self.cfg.history_chat_id:
@@ -453,7 +478,14 @@ class Bot:
                     self._task_progress(task, f"回传 {index}/{len(outputs)}", sent_bytes, total_output, True)
                     user_mode = self.storage.get_preference(int(task["user_id"]), "send_mode", PREVIEW_MODE)
                     try:
-                        _, info = sender.send(chat_id, path, user_mode, caption=relname)
+                        upload_progress["start"] = time.monotonic()
+                        _, info = sender.send(
+                            chat_id,
+                            path,
+                            user_mode,
+                            caption=relname,
+                            progress_callback=lambda done, total, label=path.name: update_upload_progress(done, total, label),
+                        )
                         sent_bytes += path.stat().st_size
                         self.storage.update_task(task_id, output_bytes=sent_bytes)
                         if self.cfg.history_chat_id:
@@ -529,6 +561,10 @@ class Bot:
         percent = min(100, int(done * 100 / total)) if total else 0
         filled = min(10, percent // 10)
         text = f"文件: {task['original_name']}\nUID: {task['user_id']}\n{'■' * filled}{'□' * (10-filled)} {phase}（{percent}%）\n{done / MB:.1f} MB / {total / MB:.1f} MB"
+        if phase.startswith("上传中"):
+            speed = int(task.get("upload_speed_bytes_per_second", 0))
+            speed_text = f"{speed / MB:.1f} MB/s" if speed >= MB else f"{speed / 1024:.1f} KB/s"
+            text += f"\n速度：{speed_text}"
         keyboard = _keyboard([[ ("取消任务", f"cancel:{task['task_id']}") ]]) if can_cancel else None
         chat_id = int(task.get("chat_id") or task["user_id"])
         try:
