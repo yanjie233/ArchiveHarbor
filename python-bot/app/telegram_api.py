@@ -7,6 +7,7 @@ limits. No third-party SDK is required.
 from __future__ import annotations
 
 import json
+import email.utils
 import http.client
 import mimetypes
 import secrets
@@ -15,12 +16,57 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import random
 from pathlib import Path
 from typing import Any
 
 
 class TelegramError(RuntimeError):
-    pass
+    """Telegram Bot API failure with retry metadata when the server throttles."""
+
+    def __init__(self, message: str, *, error_code: int | None = None, retry_after: float | None = None):
+        super().__init__(message)
+        self.error_code = error_code
+        self.retry_after = retry_after
+
+    @property
+    def is_rate_limited(self) -> bool:
+        return self.error_code == 429 or self.retry_after is not None
+
+
+class TelegramRateLimiter:
+    """Process-local conservative send limiter with server-directed cooldown."""
+
+    def __init__(self, per_chat_interval: float = 1.05, global_interval: float = 0.04):
+        import threading
+
+        self.per_chat_interval = per_chat_interval
+        self.global_interval = global_interval
+        self._condition = threading.Condition()
+        self._chat_next: dict[str, float] = {}
+        self._global_next = 0.0
+        self._cooldown_until = 0.0
+
+    def wait(self, chat_id: int | str | None = None) -> None:
+        import time
+
+        key = str(chat_id) if chat_id is not None else "__global__"
+        with self._condition:
+            while True:
+                now = time.monotonic()
+                allowed = max(self._cooldown_until, self._global_next, self._chat_next.get(key, 0.0))
+                if now >= allowed:
+                    self._global_next = now + self.global_interval
+                    self._chat_next[key] = now + self.per_chat_interval
+                    return
+                self._condition.wait(timeout=max(0.01, allowed - now))
+
+    def cooldown(self, seconds: float) -> None:
+        import time
+
+        with self._condition:
+            self._cooldown_until = max(self._cooldown_until, time.monotonic() + max(0.0, seconds))
+            self._condition.notify_all()
 
 
 class TelegramAPI:
@@ -30,6 +76,9 @@ class TelegramAPI:
         self.file_base = (file_base or base_url).rstrip("/")
         self.timeout = timeout
         self.max_download_bytes: int | None = None
+        self.rate_limiter = TelegramRateLimiter()
+        self.max_429_retries = 8
+        self.retry_after_cap_seconds = 300.0
 
     @property
     def _prefix(self) -> str:
@@ -41,8 +90,30 @@ class TelegramAPI:
 
     def call(self, method: str, payload: dict[str, Any] | None = None) -> Any:
         data = json.dumps(payload or {}, ensure_ascii=False).encode()
-        req = urllib.request.Request(self._prefix + method, data=data, headers={"Content-Type": "application/json"})
-        return self._decode(req)
+        body = {"Content-Type": "application/json"}
+        chat_id = (payload or {}).get("chat_id")
+        return self._retry_request(
+            lambda: self._decode(urllib.request.Request(self._prefix + method, data=data, headers=body)),
+            chat_id=chat_id,
+        )
+
+    def _retry_request(self, operation: Any, *, chat_id: int | str | None = None) -> Any:
+        """Retry only explicit Telegram 429 responses; never replay ambiguous I/O failures."""
+        attempts = 0
+        while True:
+            self.rate_limiter.wait(chat_id)
+            try:
+                return operation()
+            except TelegramError as exc:
+                if not exc.is_rate_limited or attempts >= self.max_429_retries:
+                    raise
+                retry_after = exc.retry_after
+                if retry_after is None:
+                    retry_after = min(2.0 ** attempts, self.retry_after_cap_seconds)
+                retry_after = min(max(0.0, float(retry_after)), self.retry_after_cap_seconds)
+                # Global cooldown coordinates concurrent worker sends as well.
+                self.rate_limiter.cooldown(retry_after + random.uniform(0.1, 0.5))
+                attempts += 1
 
     def _decode(self, req: urllib.request.Request) -> Any:
         try:
@@ -50,7 +121,13 @@ class TelegramAPI:
                 body = response.read()
         except urllib.error.HTTPError as exc:
             body = exc.read()
-            raise TelegramError(f"Telegram HTTP {exc.code}: {body[:800].decode(errors='replace')}") from exc
+            detail = body[:800].decode(errors="replace")
+            error_code, retry_after = self._rate_metadata(exc.code, body)
+            raise TelegramError(
+                f"Telegram HTTP {exc.code}: {detail}",
+                error_code=error_code,
+                retry_after=retry_after,
+            ) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             raise TelegramError(f"Telegram API unavailable: {exc}") from exc
         try:
@@ -58,7 +135,49 @@ class TelegramAPI:
         except json.JSONDecodeError as exc:
             raise TelegramError(f"Telegram returned invalid JSON: {body[:300]!r}") from exc
         if not result.get("ok"):
-            raise TelegramError(str(result.get("description", "Telegram API error")))
+            parameters = result.get("parameters") or {}
+            retry_after = parameters.get("retry_after")
+            code = result.get("error_code")
+            try:
+                retry_after = float(retry_after) if retry_after is not None else None
+            except (TypeError, ValueError):
+                retry_after = None
+            raise TelegramError(
+                str(result.get("description", "Telegram API error")),
+                error_code=int(code) if code is not None else None,
+                retry_after=retry_after,
+            )
+        return result.get("result")
+
+    @staticmethod
+    def _rate_metadata(http_code: int, body: bytes) -> tuple[int | None, float | None]:
+        try:
+            result = json.loads(body)
+            code = result.get("error_code", http_code)
+            retry_after = (result.get("parameters") or {}).get("retry_after")
+            return (int(code) if code is not None else http_code,
+                    float(retry_after) if retry_after is not None else None)
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return (http_code, None)
+
+    def _decode_bytes(self, body: bytes, *, http_status: int = 200) -> Any:
+        try:
+            result = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise TelegramError(f"Telegram returned invalid JSON: {body[:300]!r}") from exc
+        if not result.get("ok"):
+            parameters = result.get("parameters") or {}
+            retry_after = parameters.get("retry_after")
+            code = result.get("error_code", http_status)
+            try:
+                retry_after = float(retry_after) if retry_after is not None else None
+            except (TypeError, ValueError):
+                retry_after = None
+            raise TelegramError(
+                str(result.get("description", "Telegram API error")),
+                error_code=int(code) if code is not None else http_status,
+                retry_after=retry_after,
+            )
         return result.get("result")
 
     @staticmethod
@@ -79,6 +198,12 @@ class TelegramAPI:
         return b"".join(chunks), boundary
 
     def upload(self, method: str, fields: dict[str, Any], files: dict[str, Path]) -> Any:
+        return self._retry_request(
+            lambda: self._upload_once(method, fields, files),
+            chat_id=fields.get("chat_id"),
+        )
+
+    def _upload_once(self, method: str, fields: dict[str, Any], files: dict[str, Path]) -> Any:
         # Stream file bodies instead of reading multi-gigabyte archives into RAM.
         boundary = "----BotBoundary" + secrets.token_hex(12)
         prefix: list[bytes] = []

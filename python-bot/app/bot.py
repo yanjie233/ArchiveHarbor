@@ -416,11 +416,37 @@ class Bot:
                 album_paths = {path for group in image_groups for path in group}
                 for group in image_groups:
                     context.checkpoint()
-                    self.api.send_media_group(chat_id, group, media_type="photo")
-                    sent_bytes += sum(path.stat().st_size for path in group)
+                    try:
+                        self.api.send_media_group(chat_id, group, media_type="photo")
+                        sent_bytes += sum(path.stat().st_size for path in group)
+                        self.storage.update_task(task_id, output_bytes=sent_bytes)
+                    except TelegramError as exc:
+                        log.warning("Media group send failed for task %s: %s; retrying items individually", task_id, exc)
+                        # A group-level throttling or album error must not skip
+                        # the contained files or fail the whole extraction.
+                        for path in group:
+                            context.checkpoint()
+                            relname = path.relative_to(out_dir).as_posix()
+                            try:
+                                _, info = sender.send(chat_id, path, PREVIEW_MODE, caption=relname)
+                                sent_bytes += path.stat().st_size
+                                self.storage.update_task(task_id, output_bytes=sent_bytes)
+                                if self.cfg.history_chat_id:
+                                    sender.send(self.cfg.history_chat_id, path, PREVIEW_MODE,
+                                                caption=f"{relname}\nUID: {task['user_id']}", file_id=info.file_id)
+                            except TelegramError as item_exc:
+                                log.warning("Individual album item failed for task %s file %s: %s", task_id, relname, item_exc)
+                                try:
+                                    self._send(chat_id, f"文件发送失败：{relname}（稍后可重试）")
+                                except TelegramError:
+                                    pass
                     if self.cfg.history_chat_id:
                         for path in group:
-                            sender.send(self.cfg.history_chat_id, path, PREVIEW_MODE, caption=f"{path.relative_to(out_dir).as_posix()}\nUID: {task['user_id']}")
+                            relname = path.relative_to(out_dir).as_posix()
+                            try:
+                                sender.send(self.cfg.history_chat_id, path, PREVIEW_MODE, caption=f"{relname}\nUID: {task['user_id']}")
+                            except TelegramError as hist_exc:
+                                log.warning("History album item failed for task %s file %s: %s", task_id, relname, hist_exc)
                 for index, path in enumerate((p for p in outputs if p not in album_paths), 1):
                     context.checkpoint()
                     relname = path.relative_to(out_dir).as_posix()
@@ -436,18 +462,27 @@ class Bot:
                                         caption=f"{relname}\nUID: {task['user_id']}", file_id=hist_file_id)
                     except TelegramError as exc:
                         log.warning("Media send failed for task %s file %s: %s", task_id, relname, exc)
-                        self._send(chat_id, f"文件发送失败：{relname}（{exc}）")
+                        try:
+                            self._send(chat_id, f"文件发送失败：{relname}（稍后可重试）")
+                        except TelegramError as notify_exc:
+                            log.warning("Could not send failure notice for %s: %s", relname, notify_exc)
 
             if self.cfg.history_chat_id:
                 # Passwords are credentials; never disclose them to a channel.
                 # The archive remains identifiable without copying secrets.
-                self.api.send_file(self.cfg.history_chat_id, archive_path, "document", f"原压缩包：{task['original_name']}\nUID: {task['user_id']}\n{'有密码（未存档）' if password else '无密码'}")
+                try:
+                    self.api.send_file(self.cfg.history_chat_id, archive_path, "document", f"原压缩包：{task['original_name']}\nUID: {task['user_id']}\n{'有密码（未存档）' if password else '无密码'}")
+                except TelegramError as hist_exc:
+                    log.warning("Could not archive source for task %s: %s", task_id, hist_exc)
             # Charge downloaded input plus actual output bytes. Output size was
             # reserved transactionally from the original period before send.
             self.storage.settle_task(task_id, downloaded + sent_bytes, final_status="completed")
             self.storage.update_task(task_id, state="completed", completed_at=int(time.time()), output_bytes=sent_bytes)
             self._passwords.pop(task_id, None)
-            self._send(chat_id, f"任务完成：{task['original_name']}\n回传文件 {len(outputs)} 个，共 {sent_bytes / MB:.1f} MB。")
+            try:
+                self._send(chat_id, f"任务完成：{task['original_name']}\n回传文件 {len(outputs)} 个，共 {sent_bytes / MB:.1f} MB。")
+            except TelegramError as notify_exc:
+                log.warning("Task %s completed but completion notification was throttled: %s", task_id, notify_exc)
         except PasswordRequiredError:
             if task.get("password_mode") == "skip" and not self._passwords.get(task_id):
                 if self.engine.defer_for_external_input(task_id):
