@@ -98,6 +98,40 @@ class TelegramRateLimitTests(unittest.TestCase):
         self.assertEqual(result["message_id"], 3)
         self.assertEqual(len(calls), 2)
 
+    def test_multipart_http_429_response_preserves_retry_metadata(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "hello.txt"
+            path.write_text("hello")
+            payload = json.dumps({
+                "ok": False,
+                "error_code": 429,
+                "description": "Too Many Requests",
+                "parameters": {"retry_after": 35},
+            }).encode()
+
+            class Response:
+                status = 429
+
+                def read(self):
+                    return payload
+
+            with patch("http.client.HTTPSConnection.getresponse", return_value=Response()):
+                with patch("http.client.HTTPSConnection.send"):
+                    with patch("http.client.HTTPSConnection.putrequest"):
+                        with patch("http.client.HTTPSConnection.putheader"):
+                            with patch("http.client.HTTPSConnection.endheaders"):
+                                with patch("http.client.HTTPSConnection.close"):
+                                    with patch.object(self.api, "rate_limiter") as limiter:
+                                        limiter.wait.return_value = None
+                                        limiter.cooldown.return_value = None
+                                        # First response throttles; the second
+                                        # response succeeds to test upload retry.
+                                        success = type("Success", (), {"status": 200, "read": lambda _self: b'{"ok":true,"result":{"message_id":9}}'})()
+                                        getresponse = [Response(), success]
+                                        with patch("http.client.HTTPSConnection.getresponse", side_effect=getresponse):
+                                            result = self.api.upload("sendDocument", {"chat_id": 1}, {"file": path})
+            self.assertEqual(result["message_id"], 9)
+
     def test_non_429_errors_are_not_retried(self):
         calls = []
 

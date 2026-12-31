@@ -254,18 +254,17 @@ class TelegramAPI:
             response = conn.getresponse()
             body = response.read()
             if response.status >= 400:
-                raise TelegramError(f"Telegram HTTP {response.status}: {body[:800].decode(errors='replace')}")
+                error_code, retry_after = self._rate_metadata(response.status, body)
+                raise TelegramError(
+                    f"Telegram HTTP {response.status}: {body[:800].decode(errors='replace')}",
+                    error_code=error_code,
+                    retry_after=retry_after,
+                )
         except (OSError, TimeoutError, http.client.HTTPException) as exc:
             raise TelegramError(f"Telegram upload failed: {exc}") from exc
         finally:
             conn.close()
-        try:
-            result = json.loads(body)
-        except json.JSONDecodeError as exc:
-            raise TelegramError(f"Telegram returned invalid JSON: {body[:300]!r}") from exc
-        if not result.get("ok"):
-            raise TelegramError(str(result.get("description", "Telegram API error")))
-        return result.get("result")
+        return self._decode_bytes(body, http_status=response.status)
 
     def get_updates(self, offset: int | None = None, timeout: int = 40) -> list[dict[str, Any]]:
         payload: dict[str, Any] = {"timeout": timeout, "allowed_updates": ["message", "callback_query"]}
