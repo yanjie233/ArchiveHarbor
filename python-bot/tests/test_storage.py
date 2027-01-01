@@ -1,6 +1,8 @@
+import os
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from datetime import datetime
 from pathlib import Path
 
@@ -21,6 +23,13 @@ class StorageTests(unittest.TestCase):
     def tearDown(self):
         self.storage.close()
         self.tmp.cleanup()
+
+    def test_size_config_parses_legacy_mb_and_explicit_suffixes(self):
+        from app.config import Config
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "test", "MAX_UPLOAD_BYTES": "20", "MAX_ARCHIVE_BYTES": "50MB"}, clear=False):
+            cfg = Config.from_env()
+        self.assertEqual(cfg.max_upload_bytes, 20 * 1024 * 1024)
+        self.assertEqual(cfg.max_archive_bytes, 50 * 1_000_000)
 
     def test_defaults_and_user_modes(self):
         free = self.storage.ensure_user(101)

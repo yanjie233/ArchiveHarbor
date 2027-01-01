@@ -5,6 +5,8 @@ ArchiveHarbor is a self-hosted Telegram cloud extraction bot written in Go. It u
 ## Features
 
 - ZIP, encrypted ZIP/7z, RAR, TAR, TAR.GZ, TAR.BZ2 and TAR.XZ through bounded extraction and configured `7zz`.
+- The separate Python bot in [`python-bot/`](python-bot/) routes ZIP methods Python cannot decode (Deflate64/legacy encryption) to 7-Zip and accepts common size suffixes; Telegram-delivered documents are not rejected by a duplicate upload cap.
+- The Python bot's documented decoder requirements and compatibility boundaries are in [`python-bot/COMPATIBILITY.md`](python-bot/COMPATIBILITY.md).
 - Daily, weekly and check-in quota buckets with transactional reservations and idempotent settlement.
 - Preview and lossless delivery modes; optional FFmpeg/FFprobe video previews.
 - Configurable required-channel membership gate, separate from the private history channel.

@@ -15,6 +15,26 @@ def _int(name: str, default: int, minimum: int = 0) -> int:
     return max(minimum, value)
 
 
+def _size_bytes(name: str, default_bytes: int, *, bare_number_multiplier: int = 1) -> int:
+    """Parse bytes with explicit B/MB/MiB/GB/GiB suffixes and legacy units."""
+    import re
+
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default_bytes
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([A-Za-z]*)\s*", raw)
+    if not match:
+        return default_bytes
+    unit = match.group(2).lower()
+    units = {"": bare_number_multiplier, "b": 1, "byte": 1, "bytes": 1,
+             "kb": 1000, "mb": 1000**2, "gb": 1000**3,
+             "kib": 1024, "mib": 1024**2, "gib": 1024**3}
+    multiplier = units.get(unit)
+    if multiplier is None:
+        return default_bytes
+    return max(1, int(float(match.group(1)) * multiplier))
+
+
 def _ids(name: str) -> frozenset[int]:
     values: set[int] = set()
     for item in os.getenv(name, "").split(","):
@@ -62,12 +82,14 @@ class Config:
             admin_ids=_ids("ADMIN_IDS"),
             global_workers=_int("GLOBAL_WORKERS", 2, 1),
             reserve_bytes=_int("DISK_RESERVE_BYTES", 1024**3),
-            # Telegram-hosted Bot API file downloads historically cap at 20 MB.
-            # Local Bot API operators can raise this explicitly with env config.
-            max_archive_bytes=_int("MAX_ARCHIVE_BYTES", 2 * 1024**3, 1),
+            # Independent archive-bomb/input safety cap; accept legacy plain
+            # byte integers as well as suffixes such as 4GiB or 4096MB.
+            max_archive_bytes=_size_bytes("MAX_ARCHIVE_BYTES", 4 * 1024**3),
             max_extract_bytes=_int("MAX_EXTRACT_BYTES", 100 * 1024**3, 1),
             max_archive_entries=_int("MAX_ARCHIVE_ENTRIES", 100_000, 1),
-            max_upload_bytes=_int("MAX_UPLOAD_BYTES", 2 * 1024**3, 1),
+            # Retained for download safety checks only; this is not a preflight
+            # rejection limit for Telegram-delivered documents.
+            max_upload_bytes=_size_bytes("MAX_UPLOAD_BYTES", 4 * 1024**3, bare_number_multiplier=1024**2),
             poll_timeout=_int("POLL_TIMEOUT", 40, 1),
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
         )

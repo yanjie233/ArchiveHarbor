@@ -94,6 +94,49 @@ class ArchiveTests(unittest.TestCase):
         self.assertFalse((self.root / "too-large").exists())
         self.assertFalse((self.root / "too-many").exists())
 
+    def test_deflate64_zip_is_routed_to_external_decoder(self):
+        archive = self.root / "deflate64.zip"
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as bundle:
+            bundle.writestr("payload.txt", b"data")
+        with zipfile.ZipFile(archive) as bundle:
+            info = bundle.getinfo("payload.txt")
+        raw = bytearray(archive.read_bytes())
+        raw[info.header_offset + 8:info.header_offset + 10] = (9).to_bytes(2, "little")
+        offset = 0
+        while True:
+            index = raw.find(b"PK\\x01\\x02", offset)
+            if index < 0:
+                break
+            raw[index + 10:index + 12] = (9).to_bytes(2, "little")
+            offset = index + 4
+        archive.write_bytes(raw)
+        self.assertEqual(probe_archive(archive).format, "zip-external")
+
+    def test_encrypted_zip_is_routed_to_external_decoder(self):
+        archive = self._zip("encrypted.zip", [("payload.txt", b"data")])
+        with zipfile.ZipFile(archive) as bundle:
+            info = bundle.getinfo("payload.txt")
+        with archive.open("r+b") as stream:
+            stream.seek(info.header_offset + 6)
+            stream.write((1).to_bytes(2, "little"))
+        self.assertEqual(probe_archive(archive).format, "zip-external")
+
+    def test_central_directory_deflate64_routes_to_external_decoder(self):
+        archive = self._zip("central-deflate64.zip", [("payload.txt", b"data")])
+        raw = bytearray(archive.read_bytes())
+        offset = 0
+        found = False
+        while True:
+            index = raw.find(b"PK\x01\x02", offset)
+            if index < 0:
+                break
+            raw[index + 10:index + 12] = (9).to_bytes(2, "little")
+            offset = index + 4
+            found = True
+        self.assertTrue(found)
+        archive.write_bytes(raw)
+        self.assertEqual(probe_archive(archive).format, "zip-external")
+
     def test_optional_7z_extract_uses_tool_and_checks_output(self):
         from app.archive import _extract_external
 

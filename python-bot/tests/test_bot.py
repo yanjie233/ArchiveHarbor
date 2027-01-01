@@ -97,6 +97,32 @@ class BotTests(unittest.TestCase):
         self.assertEqual(self.storage.count_tasks(user_id=22), 0)
         self.assertIn("私聊", self.sent[-1][1])
 
+    def test_document_limit_message_never_rounds_to_zero_gib(self):
+        cfg = config(self.root)
+        object.__setattr__(cfg, "max_archive_bytes", 20 * 1024 * 1024)
+        object.__setattr__(cfg, "max_upload_bytes", 20 * 1024 * 1024)
+        self.bot.cfg = cfg
+        self.bot._on_document({
+            "chat": {"id": 22, "type": "private"},
+            "from": {"id": 22},
+            "document": {"file_id": "too-large", "file_name": "big.zip", "file_size": 25 * 1024 * 1024},
+        })
+        self.assertEqual(self.storage.count_tasks(user_id=22), 0)
+        self.assertNotIn("0.0 GiB", self.sent[-1][1])
+        self.assertIn("20 MB", self.sent[-1][1])
+
+    def test_telegram_delivered_file_is_not_rejected_by_secondary_upload_limit(self):
+        cfg = config(self.root)
+        object.__setattr__(cfg, "max_archive_bytes", 4 * GIB)
+        object.__setattr__(cfg, "max_upload_bytes", 20 * 1024 * 1024)
+        self.bot.cfg = cfg
+        self.bot._on_document({
+            "chat": {"id": 22, "type": "private"},
+            "from": {"id": 22},
+            "document": {"file_id": "telegram-accepted", "file_name": "premium.zip", "file_size": 40 * 1024 * 1024},
+        })
+        self.assertEqual(self.storage.count_tasks(user_id=22), 1)
+
     def test_me_checkin_uses_returned_record_not_number(self):
         self.storage.update_config(checkin_reward_bytes=5 * 1024 * 1024)
         self.bot._me_callback(22, 22, "checkin")

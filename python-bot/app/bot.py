@@ -155,11 +155,11 @@ class Bot:
         if size <= 0:
             self._send(chat_id, "Telegram 未提供有效文件大小，无法安全锁定流量；请重新发送文件。")
             return
+        # Telegram only delivers files that have already passed the account's
+        # own transport limit. Do not re-reject them with a duplicate upload
+        # cap; retain just the separate anti-archive-bomb safety limit.
         if size > self.cfg.max_archive_bytes:
-            self._send(chat_id, f"压缩包过大，当前限制为 {self.cfg.max_archive_bytes / GB:.1f} GiB。")
-            return
-        if size > self.cfg.max_upload_bytes:
-            self._send(chat_id, f"当前 Bot API 文件传输限制为 {self.cfg.max_upload_bytes / GB:.1f} GiB。大文件请联系管理员配置 Local Bot API。")
+            self._send(chat_id, f"压缩包超过机器人归档安全上限 {self.cfg.max_archive_bytes / GB:.2f} GiB（{self.cfg.max_archive_bytes / MB:.0f} MB）。请管理员检查 MAX_ARCHIVE_BYTES。")
             return
         if not self._looks_like_archive(name):
             self._send(chat_id, "暂不支持此格式。支持 zip、7z、rar、tar、tar.gz、tar.bz2、tar.xz。")
@@ -353,8 +353,11 @@ class Bot:
 
                 self.api.download(meta["file_path"], archive_path, progress_callback=progress, checkpoint=context.checkpoint)
             downloaded = archive_path.stat().st_size
-            if downloaded > self.cfg.max_archive_bytes or downloaded > self.cfg.max_upload_bytes:
-                raise ArchiveError("actual downloaded archive exceeds configured byte limit")
+            if downloaded > self.cfg.max_archive_bytes:
+                raise ArchiveError(
+                    f"downloaded archive exceeds robot safety limit ({self.cfg.max_archive_bytes / MB:.0f} MB); "
+                    "check MAX_ARCHIVE_BYTES units/configuration"
+                )
             self.storage.update_task(task_id, downloaded_bytes=downloaded, state="extracting")
 
             context.checkpoint()

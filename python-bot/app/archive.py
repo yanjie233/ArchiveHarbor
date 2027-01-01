@@ -75,6 +75,23 @@ def probe_archive_size(archive: os.PathLike[str] | str) -> int:
     return Path(archive).stat().st_size
 
 
+def _zip_requires_external(archive: Path) -> bool:
+    """Detect ZIP algorithms/encryption unsupported by stdlib zipfile."""
+    unsupported_methods = {9, 20, 93, 94, 95, 96, 97, 98, 99}
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            if any(info.compress_type in unsupported_methods or (info.flag_bits & 0x1) for info in bundle.infolist()):
+                return True
+        with archive.open("rb") as stream:
+            header = stream.read(10)
+        return len(header) >= 10 and header[:4] == b"PK\x03\x04" and (
+            int.from_bytes(header[6:8], "little") & 0x1
+            or int.from_bytes(header[8:10], "little") in unsupported_methods
+        )
+    except (zipfile.BadZipFile, OSError):
+        return True
+
+
 def probe_archive(archive: os.PathLike[str] | str) -> ArchiveProbe:
     """Identify a supported archive and report its size and known contents.
 
@@ -85,17 +102,25 @@ def probe_archive(archive: os.PathLike[str] | str) -> ArchiveProbe:
 
     path = Path(archive)
     size = path.stat().st_size
-    if zipfile.is_zipfile(path):
+    if zipfile.is_zipfile(path) and not _zip_requires_external(path):
         with zipfile.ZipFile(path) as bundle:
             infos = bundle.infolist()
             return ArchiveProbe("zip", size, len(infos), sum(i.file_size for i in infos if not i.is_dir()))
 
     with path.open("rb") as stream:
-        magic = stream.read(8)
+        magic = stream.read(16)
     if magic.startswith(b"7z\xbc\xaf'\x1c"):
         return ArchiveProbe("7z", size)
     if magic.startswith(b"Rar!\x1a\x07\x00") or magic.startswith(b"Rar!\x1a\x07\x01\x00"):
         return ArchiveProbe("rar", size)
+    if magic.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        return ArchiveProbe("zip-external", size)
+    if magic.startswith(b"\x28\xb5\x2f\xfd"):
+        return ArchiveProbe("zstd", size)
+    if magic.startswith(b"MSCF"):
+        return ArchiveProbe("cab", size)
+    if magic.startswith(b"\x04\x22\x4d\x18"):
+        return ArchiveProbe("lz4", size)
 
     try:
         with tarfile.open(path, mode="r:*") as bundle:
@@ -116,6 +141,19 @@ def probe_archive(archive: os.PathLike[str] | str) -> ArchiveProbe:
             )
     except (tarfile.TarError, OSError, EOFError):
         pass
+    suffix = path.name.lower()
+    for suffixes, format_name in (
+        ((".tar.zst", ".tzst"), "tar.zst"),
+        ((".tar.lz4", ".tlz4"), "tar.lz4"),
+        ((".gz", ".gzip"), "gzip"),
+        ((".bz2", ".bzip2"), "bzip2"),
+        ((".xz", ".lzma"), "xz"),
+        ((".zst",), "zstd"),
+        ((".lz4",), "lz4"),
+        ((".cab",), "cab"),
+    ):
+        if suffix.endswith(suffixes):
+            return ArchiveProbe(format_name, size)
     raise UnsupportedArchiveError(f"unsupported or invalid archive format: {path.name}")
 
 
@@ -331,10 +369,10 @@ def extract_archive(
 
 
 def _tool_for(format_name: str) -> str | None:
-    if format_name == "7z":
-        return shutil.which("7zz") or shutil.which("7z")
+    if format_name in {"7z", "zip-external", "gzip", "bzip2", "xz", "zstd", "cab", "lz4", "tar.zst", "tar.lz4"}:
+        return shutil.which("7zz") or shutil.which("7z") or shutil.which("bsdtar")
     if format_name == "rar":
-        return shutil.which("unrar")
+        return shutil.which("unrar") or shutil.which("unar") or shutil.which("7zz") or shutil.which("7z")
     return None
 
 
@@ -540,16 +578,29 @@ def _extract_external(
 ) -> tuple[int, int]:
     tool = _tool_for(format_name)
     if tool is None:
-        choices = "7zz or 7z" if format_name == "7z" else "unrar"
-        raise UnsupportedArchiveError(f"{format_name} extraction unavailable: install {choices}")
+        choices = "7zz/7z (recommended) or bsdtar" if format_name != "rar" else "unrar/unar or 7zz/7z"
+        raise UnsupportedArchiveError(
+            f"{format_name} extraction unavailable: install {choices}; Python zipfile cannot decode all encryption/compression methods"
+        )
 
     archive_path = archive.resolve(strict=True)
-    if format_name == "7z":
+    tool_name = Path(tool).name.lower()
+    use_7z_cli = tool_name in {"7z", "7zz"}
+    use_unrar_cli = tool_name == "unrar"
+    use_unar_cli = tool_name == "unar"
+    if tool_name == "bsdtar":
+        if format_name in {"rar", "7z", "zip-external"}:
+            raise UnsupportedArchiveError(f"{format_name} requires 7z/7zz or unrar/unar; bsdtar handles common unencrypted containers only")
+        result = _external_run([tool, "-xf", str(archive_path), "-C", str(staging)], timeout=timeout)
+        if result.returncode != 0:
+            _external_failure(result, format_name, "extraction")
+        return _validate_external_tree(staging, max_extracted_bytes=max_extracted_bytes, max_entries=max_entries)
+    if use_7z_cli:
         listing = _external_run([tool, "l", "-slt", "-sccUTF-8", str(archive_path)], timeout=timeout)
         if listing.returncode != 0:
             _external_failure(listing, format_name, "listing")
         members, encrypted = _parse_7z_listing(_output_text(listing))
-    else:
+    elif use_unrar_cli:
         listing_args = [tool, "lt"]
         if password is not None:
             listing_args.append(f"-p{password}")
@@ -560,10 +611,16 @@ def _extract_external(
         if listing.returncode != 0:
             _external_failure(listing, format_name, "listing")
         members, encrypted = _parse_unrar_listing(_output_text(listing))
+    else:
+        # unar listing formats differ across versions; it has no reliable
+        # machine-readable listing API. The output tree is still fully checked
+        # for traversal, symlinks, hard links, count and expanded size.
+        members = []
+        encrypted = False
 
-    if encrypted and password is None:
+    if encrypted and password is None and format_name in {"rar", "7z", "zip-external"}:
         raise PasswordRequiredError(f"{format_name} archive is password-protected")
-    if len(members) > max_entries:
+    if members and len(members) > max_entries:
         raise ArchiveLimitError("maximum archive entry count exceeded")
     declared_total = 0
     for name, size, is_dir in members:
@@ -575,20 +632,24 @@ def _extract_external(
         if declared_total > max_extracted_bytes:
             raise ArchiveLimitError("maximum extracted byte count exceeded")
 
-    if format_name == "7z":
+    if use_7z_cli:
         extract_args = [tool, "x", "-y", "-bd", "-bb0", f"-o{staging}"]
-    else:
+    elif use_unrar_cli:
         extract_args = [tool, "x", "-y", "-idq"]
+    else:
+        extract_args = [tool, "-force-overwrite", "-output-directory", str(staging)]
     # Keep the password in an argv item rather than shell text; subprocess is
     # invoked with shell=False. A leading dash is part of the tool's -p option.
     if password is not None:
         extract_args.append(f"-p{password}")
-    elif format_name == "rar":
+    elif format_name == "rar" and use_unrar_cli:
         extract_args.append("-p-")
-    if format_name == "7z":
+    if use_7z_cli:
         extract_args.append(str(archive_path))
-    if format_name == "rar":
+    elif format_name == "rar" and use_unrar_cli:
         extract_args.extend([str(archive_path), str(staging) + os.sep])
+    else:
+        extract_args.append(str(archive_path))
     result = _external_run(extract_args, timeout=timeout)
     if result.returncode != 0:
         _external_failure(result, format_name, "extraction")
