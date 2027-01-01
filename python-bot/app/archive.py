@@ -596,7 +596,12 @@ def _extract_external(
             _external_failure(result, format_name, "extraction")
         return _validate_external_tree(staging, max_extracted_bytes=max_extracted_bytes, max_entries=max_entries)
     if use_7z_cli:
-        listing = _external_run([tool, "l", "-slt", "-sccUTF-8", str(archive_path)], timeout=timeout)
+        listing_args = [tool, "l", "-slt", "-sccUTF-8"]
+        # Encrypted 7z/ZIP headers cannot be listed without the same password
+        # supplied to extraction; `-p-` explicitly avoids interactive prompts.
+        listing_args.append(f"-p{password}" if password is not None else "-p-")
+        listing_args.append(str(archive_path))
+        listing = _external_run(listing_args, timeout=timeout)
         if listing.returncode != 0:
             _external_failure(listing, format_name, "listing")
         members, encrypted = _parse_7z_listing(_output_text(listing))
