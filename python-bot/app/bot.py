@@ -26,7 +26,7 @@ from .archive import (
 from .config import Config
 from .engine import TaskCancelled, TaskState, TaskTimedOut
 from .media import LOSSLESS_MODE, PREVIEW_MODE, MediaSender
-from .telegram_api import TelegramAPI, TelegramError
+from .telegram_api import LargeFileDownloadError, TelegramAPI, TelegramError
 from .storage import InsufficientQuotaError, QueueLimitError, StorageError
 
 log = logging.getLogger(__name__)
@@ -172,7 +172,7 @@ class Bot:
             self.storage.reserve_task(
                 user_id, task_id, name, str(archive_path), size,
                 state="awaiting_password_choice", file_id=doc["file_id"], chat_id=chat_id,
-                original_name=name, local_archive=str(archive_path),
+                original_name=name, local_archive=str(archive_path), source_message_id=int(message.get("message_id", 0) or 0),
             )
         except QueueLimitError:
             self._send(chat_id, "你的排队任务已达到上限，请等待已有任务完成。")
@@ -351,7 +351,22 @@ class Bot:
                     self.storage.update_task(task_id, downloaded_bytes=done, state="downloading")
                     self._task_progress(task, "下载中", done, int(task["archive_size"]), True)
 
-                self.api.download(meta["file_path"], archive_path, progress_callback=progress, checkpoint=context.checkpoint)
+                try:
+                    self.api.download(meta["file_path"], archive_path, progress_callback=progress, checkpoint=context.checkpoint)
+                except LargeFileDownloadError as download_exc:
+                    source_message_id = task.get("source_message_id")
+                    if not source_message_id:
+                        raise TelegramError(
+                            "Cloud Bot API cannot download this large file, and the source Telegram message id is unavailable"
+                        ) from download_exc
+                    log.info("Cloud getFile limit reached for task %s; falling back to MTProto", task_id)
+                    self.api.download_mtproto(
+                        chat_id,
+                        int(source_message_id),
+                        archive_path,
+                        progress_callback=progress,
+                        checkpoint=context.checkpoint,
+                    )
             downloaded = archive_path.stat().st_size
             if downloaded > self.cfg.max_archive_bytes:
                 raise ArchiveError(

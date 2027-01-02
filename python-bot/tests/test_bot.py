@@ -80,11 +80,13 @@ class BotTests(unittest.TestCase):
         self.bot._on_document({
             "chat": {"id": 22, "type": "private"},
             "from": {"id": 22, "username": "user"},
+            "message_id": 1001,
             "document": {"file_id": "tg-id", "file_name": "sample.zip", "file_size": 1024},
         })
         task = self.storage.list_tasks(user_id=22, limit=1)[0]
         self.assertEqual(task["state"], "awaiting_password_choice")
         self.assertEqual(task["file_id"], "tg-id")
+        self.assertEqual(task["source_message_id"], 1001)
         self.assertEqual(task["status"], "locked")
         self.assertTrue(self.sent)
 
@@ -92,6 +94,7 @@ class BotTests(unittest.TestCase):
         self.bot._on_document({
             "chat": {"id": -100, "type": "group"},
             "from": {"id": 22},
+            "message_id": 1002,
             "document": {"file_id": "tg-id", "file_name": "sample.zip", "file_size": 1024},
         })
         self.assertEqual(self.storage.count_tasks(user_id=22), 0)
@@ -105,6 +108,7 @@ class BotTests(unittest.TestCase):
         self.bot._on_document({
             "chat": {"id": 22, "type": "private"},
             "from": {"id": 22},
+            "message_id": 1003,
             "document": {"file_id": "too-large", "file_name": "big.zip", "file_size": 25 * 1024 * 1024},
         })
         self.assertEqual(self.storage.count_tasks(user_id=22), 0)
@@ -119,9 +123,57 @@ class BotTests(unittest.TestCase):
         self.bot._on_document({
             "chat": {"id": 22, "type": "private"},
             "from": {"id": 22},
+            "message_id": 1004,
             "document": {"file_id": "telegram-accepted", "file_name": "premium.zip", "file_size": 40 * 1024 * 1024},
         })
         self.assertEqual(self.storage.count_tasks(user_id=22), 1)
+
+    def test_large_file_mtproto_fallback_uses_source_message_id(self):
+        self.storage.ensure_user(22)
+        task = self.storage.reserve_task(
+            22, "mtproto-large", "large.zip", "/tmp/large.zip", 100,
+            state="queued", file_id="cloud-file-id", chat_id=22,
+            original_name="large.zip", local_archive="/tmp/large.zip", source_message_id=9876,
+        )
+        self.storage.update_task(str(task["task_id"]), state="downloading")
+        self.bot.api.call = lambda *_args, **_kwargs: {"file_path": "ignored"}
+        from app.telegram_api import LargeFileDownloadError
+        self.bot.api.download = lambda *_args, **_kwargs: (_ for _ in ()).throw(LargeFileDownloadError("Telegram HTTP 400: file is too big", error_code=400))
+        called = []
+
+        def fallback(chat_id, message_id, destination, **kwargs):
+            called.append((chat_id, message_id))
+            Path(destination).write_bytes(b"x" * 100)
+            if kwargs.get("progress_callback"):
+                kwargs["progress_callback"](100, 100)
+            return destination
+
+        from app.telegram_api import LargeFileDownloadError
+        self.bot.api.download_mtproto = fallback
+        context = type("Context", (), {
+            "work_dir": self.root / "worker",
+            "check_cancelled": lambda self: None,
+            "check_deadline": lambda self: None,
+            "check_cancelled_or_expired": lambda self: None,
+            "checkpoint": lambda self: None,
+            "cancellation": type("Cancel", (), {"wait": lambda *_args: False})(),
+            "remaining_seconds": 60,
+        })()
+        # Avoid executing archive extraction; assert the MTProto fallback before
+        # later processing reports a controlled unsupported archive result.
+        self.bot.cfg.work_dir.mkdir(parents=True, exist_ok=True)
+        from app import archive
+        original_probe = archive.probe_archive
+        archive.probe_archive = lambda _path: type("Probe", (), {"uncompressed_bytes": 0, "format": "zip"})()
+        original_extract = archive.extract_archive
+        archive.extract_archive = lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("stop after fallback"))
+        try:
+            self.bot._process_task(str(task["task_id"]), Path("/tmp/large.zip"), context)
+        finally:
+            archive.probe_archive = original_probe
+            archive.extract_archive = original_extract
+        self.assertEqual(called, [(22, 9876)])
+        self.assertEqual(self.storage.get_task(str(task["task_id"]))["downloaded_bytes"], 100)
 
     def test_me_checkin_uses_returned_record_not_number(self):
         self.storage.update_config(checkin_reward_bytes=5 * 1024 * 1024)

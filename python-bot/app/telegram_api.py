@@ -34,6 +34,10 @@ class TelegramError(RuntimeError):
         return self.error_code == 429 or self.retry_after is not None
 
 
+class LargeFileDownloadError(TelegramError):
+    """Hosted Bot API getFile limit; caller may retry through MTProto."""
+
+
 class TelegramRateLimiter:
     """Process-local conservative send limiter with server-directed cooldown."""
 
@@ -79,6 +83,69 @@ class TelegramAPI:
         self.rate_limiter = TelegramRateLimiter()
         self.max_429_retries = 8
         self.retry_after_cap_seconds = 300.0
+        self.mtproto = None
+        self._mtproto_lock = None
+
+    def _get_mtproto(self):
+        if self.mtproto is None:
+            import os
+            import threading
+            from telethon import TelegramClient
+
+            api_id = int(os.getenv("TELEGRAM_API_ID", "0"))
+            api_hash = os.getenv("TELEGRAM_API_HASH", "").strip()
+            if not api_id or not api_hash:
+                raise TelegramError("Large-file download needs TELEGRAM_API_ID and TELEGRAM_API_HASH with MTProto enabled")
+            session = os.getenv("TELEGRAM_MTPROTO_SESSION", "data/mtproto_bot")
+            self._mtproto_lock = threading.RLock()
+            # Use Telethon's native SQLite session store in a private location.
+            session_path = Path(session)
+            session_path.parent.mkdir(parents=True, exist_ok=True)
+            self.mtproto = TelegramClient(session, api_id, api_hash)
+            try:
+                self.mtproto.start(bot_token=self.token)
+            except Exception:
+                self.mtproto = None
+                raise
+            if session_path.exists():
+                session_path.chmod(0o600)
+        return self.mtproto
+
+    def download_mtproto(
+        self,
+        chat_id: int | str,
+        message_id: int,
+        destination: Path,
+        *,
+        progress_callback: Any = None,
+        checkpoint: Any = None,
+    ) -> Path:
+        """Fallback via an independent Telethon bot session for cloud getFile caps."""
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        client = self._get_mtproto()
+        lock = self._mtproto_lock
+        with lock:
+            try:
+                message = client.get_messages(int(chat_id), ids=int(message_id))
+                if message is None or not getattr(message, "media", None):
+                    raise TelegramError("MTProto could not find the original document message")
+
+                def progress(current: int, total: int) -> None:
+                    if checkpoint is not None:
+                        checkpoint()
+                    if progress_callback is not None:
+                        progress_callback(int(current), int(total or 0))
+
+                saved = client.download_media(message, file=str(destination), progress_callback=progress)
+                if not saved or not destination.is_file():
+                    raise TelegramError("MTProto media download returned no file")
+                return destination
+            except TelegramError:
+                destination.unlink(missing_ok=True)
+                raise
+            except Exception as exc:
+                destination.unlink(missing_ok=True)
+                raise TelegramError(f"MTProto large-file download failed: {type(exc).__name__}: {exc}") from exc
 
     @property
     def _prefix(self) -> str:
@@ -123,7 +190,13 @@ class TelegramAPI:
             body = exc.read()
             detail = body[:800].decode(errors="replace")
             error_code, retry_after = self._rate_metadata(exc.code, body)
-            raise TelegramError(
+            description = ""
+            try:
+                description = str(json.loads(body).get("description", ""))
+            except (json.JSONDecodeError, AttributeError):
+                pass
+            error_type = LargeFileDownloadError if ("file is too big" in description.lower() or "file too big" in description.lower()) else TelegramError
+            raise error_type(
                 f"Telegram HTTP {exc.code}: {detail}",
                 error_code=error_code,
                 retry_after=retry_after,
@@ -142,8 +215,10 @@ class TelegramAPI:
                 retry_after = float(retry_after) if retry_after is not None else None
             except (TypeError, ValueError):
                 retry_after = None
-            raise TelegramError(
-                str(result.get("description", "Telegram API error")),
+            description = str(result.get("description", "Telegram API error"))
+            error_type = LargeFileDownloadError if ("file is too big" in description.lower() or "file too big" in description.lower()) else TelegramError
+            raise error_type(
+                description,
                 error_code=int(code) if code is not None else None,
                 retry_after=retry_after,
             )
@@ -173,8 +248,10 @@ class TelegramAPI:
                 retry_after = float(retry_after) if retry_after is not None else None
             except (TypeError, ValueError):
                 retry_after = None
-            raise TelegramError(
-                str(result.get("description", "Telegram API error")),
+            description = str(result.get("description", "Telegram API error"))
+            error_type = LargeFileDownloadError if ("file is too big" in description.lower() or "file too big" in description.lower()) else TelegramError
+            raise error_type(
+                description,
                 error_code=int(code) if code is not None else http_status,
                 retry_after=retry_after,
             )

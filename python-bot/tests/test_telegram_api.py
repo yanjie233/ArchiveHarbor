@@ -7,7 +7,7 @@ import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
-from app.telegram_api import TelegramAPI, TelegramError
+from app.telegram_api import LargeFileDownloadError, TelegramAPI, TelegramError
 
 
 class TelegramRateLimitTests(unittest.TestCase):
@@ -18,6 +18,58 @@ class TelegramRateLimitTests(unittest.TestCase):
         self.api.rate_limiter.global_interval = 0
         self.api.rate_limiter.cooldown = lambda _seconds: None
         self.api.max_429_retries = 2
+
+    def test_file_too_big_is_specialized_for_mtproto_fallback(self):
+        body = json.dumps({
+            "ok": False,
+            "error_code": 400,
+            "description": "Bad Request: file is too big",
+        }).encode()
+        error = urllib.error.HTTPError("https://api.telegram.org", 400, "Bad Request", {}, None)
+        error.read = lambda: body
+        with patch("urllib.request.urlopen", side_effect=error):
+            with self.assertRaises(LargeFileDownloadError):
+                self.api._decode(urllib.request.Request("https://api.telegram.org/file/bot/test/file"))
+
+    def test_bot_api_400_file_too_big_not_raised_for_send_method(self):
+        body = json.dumps({"ok": False, "error_code": 400, "description": "Bad Request: file is too big"}).encode()
+        with self.assertRaises(LargeFileDownloadError):
+            self.api._decode_bytes(body, http_status=400)
+
+    def test_mtproto_fallback_callback_reads_original_message_media(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        destination = Path(temp.name) / "input.bin"
+        events = []
+
+        class Message:
+            media = object()
+
+        class Client:
+            def get_messages(self, chat_id, ids):
+                events.append(("lookup", chat_id, ids))
+                return Message()
+
+            def download_media(self, message, file, progress_callback):
+                events.append(("download", file))
+                Path(file).write_bytes(b"large-data")
+                progress_callback(10, 10)
+                return file
+
+        self.api.mtproto = Client()
+        import threading
+        self.api._mtproto_lock = threading.RLock()
+        checkpoints = []
+        progress = []
+        result = self.api.download_mtproto(
+            123, 456, destination,
+            checkpoint=lambda: checkpoints.append(True),
+            progress_callback=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual(events[0], ("lookup", 123, 456))
+        self.assertTrue(result.is_file())
+        self.assertTrue(checkpoints)
+        self.assertEqual(progress, [(10, 10)])
 
     def test_upload_progress_reports_monotonic_bytes_and_completion(self):
         with tempfile.TemporaryDirectory() as temp:

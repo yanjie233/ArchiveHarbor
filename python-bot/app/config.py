@@ -64,6 +64,8 @@ class Config:
     max_upload_bytes: int
     poll_timeout: int
     log_level: str
+    api_id: int = 0
+    api_hash: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -92,6 +94,8 @@ class Config:
             max_upload_bytes=_size_bytes("MAX_UPLOAD_BYTES", 4 * 1024**3, bare_number_multiplier=1024**2),
             poll_timeout=_int("POLL_TIMEOUT", 40, 1),
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
+            api_id=_int("TELEGRAM_API_ID", 0),
+            api_hash=os.getenv("TELEGRAM_API_HASH", "").strip(),
         )
 
 

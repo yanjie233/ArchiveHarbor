@@ -7,6 +7,14 @@ Bot API server already enforce transport acceptance before the bot receives it.
 If the received file cannot subsequently be fetched, the bot reports that as a
 download/API failure rather than calling it too large.
 
+When hosted Bot API `getFile` rejects a Telegram-accepted file with `file is too
+big`, the Python bot can retry the original message download over MTProto using an
+independent Telethon bot session. Configure `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`,
+and a writable `TELEGRAM_MTPROTO_SESSION`; the normal Bot API token remains
+unchanged. The source `message_id` is stored per task for this fallback. If
+MTProto credentials/session cannot authorize or fetch the message, the user gets
+an explicit fallback error.
+
 ## Supported decoding paths
 
 - ZIP Store, Deflate, BZIP2 and LZMA: Python standard library.
